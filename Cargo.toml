@@ -10,6 +10,7 @@ members = [
     "crates/lslviz-app",
     "crates/lslviz-testutil",
     "crates/lslviz-log",
+    "crates/lslviz-render",
     "tools/synth-outlet",
     "tools/xdf-inspect",
     "tools/ingest-bench",
@@ -28,10 +29,12 @@ publish = false # an application, never meant for crates.io
 #   lslviz-core = { path = "crates/lslviz-core" }
 [workspace.dependencies]
 lslviz-core = { path = "crates/lslviz-core" }
+lslviz-dsp = { path = "crates/lslviz-dsp" }
 lslviz-testutil = { path = "crates/lslviz-testutil" }
 lslviz-lsl = { path = "crates/lslviz-lsl" }
 lslviz-xdf = { path = "crates/lslviz-xdf" }
 lslviz-log = { path = "crates/lslviz-log" }
+lslviz-render = { path = "crates/lslviz-render" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 # GUI. Default features minus what costs footprint without helping us:
@@ -41,6 +44,16 @@ clap = { version = "4", features = ["derive"] }
 # - links (opens URLs in a browser), web_screen_reader (web builds only).
 # `wgpu` keeps every wgpu backend: Vulkan, GL (software fallback), DX12, Metal.
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11", "clipboard"] }
+# The trace renderer talks to wgpu directly. Same major version as eframe's
+# (egui-wgpu 0.38 → wgpu 30), so both use one wgpu; eframe enables the
+# backends. `wgsl`: shaders are written in WGSL.
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
+# Views plain structs (`#[repr(C)]`) as bytes for GPU uploads, checked at
+# compile time. Already built for egui-wgpu, so it costs nothing extra.
+bytemuck = { version = "1", features = ["derive"] }
+# Dev-only: blocks on wgpu's async adapter/device requests in tests
+# (tiny, already in the tree through eframe).
+pollster = "1"
 libloading = "0.8"
 log = "0.4"
 thiserror = "2"

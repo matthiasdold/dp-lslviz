@@ -6,10 +6,45 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use lslviz_dsp::{FilterSpec, Notch};
 use lslviz_lsl::{Lsl, resolve_all};
 
 use crate::ingest::{StreamMeta, Subscription};
 use crate::telemetry::{CpuMeter, resident_bytes};
+
+/// Filters for the stress test with DSP. `#[derive(clap::Args)]` turns the
+/// fields into command-line options (`--high-pass 0.5`, `--car`, …).
+#[derive(clap::Args, Debug)]
+pub struct FilterArgs {
+    /// High-pass (4th-order Butterworth) at this frequency, in Hz.
+    #[arg(long)]
+    high_pass: Option<f64>,
+    /// Low-pass (4th-order Butterworth) at this frequency, in Hz.
+    #[arg(long)]
+    low_pass: Option<f64>,
+    /// Mains notch at this frequency (50 or 60), all harmonics.
+    #[arg(long)]
+    notch: Option<f64>,
+    /// Common average reference.
+    #[arg(long)]
+    car: bool,
+    /// Start unfiltered and change to the filters after this many seconds,
+    /// re-filtering the history (to measure the re-filter).
+    #[arg(long)]
+    refilter_after: Option<f64>,
+}
+
+impl FilterArgs {
+    fn spec(&self) -> FilterSpec {
+        FilterSpec {
+            car: self.car,
+            car_exclude: Vec::new(),
+            high_pass_hz: self.high_pass,
+            low_pass_hz: self.low_pass,
+            notch: self.notch.map(Notch::new),
+        }
+    }
+}
 
 pub fn run(
     lsl: &Lsl,
@@ -17,7 +52,15 @@ pub fn run(
     seconds: Option<f64>,
     history_s: f64,
     raw_history_s: f64,
+    filters: &FilterArgs,
 ) -> Result<()> {
+    let spec = filters.spec();
+    // With --refilter-after the filters come later, as a change.
+    let initial = if filters.refilter_after.is_some() {
+        FilterSpec::default()
+    } else {
+        spec.clone()
+    };
     let mut streams = Vec::new();
     for info in resolve_all(lsl, wait)? {
         let meta = StreamMeta::of(&info);
@@ -28,10 +71,11 @@ pub fn run(
                 meta,
                 history_s,
                 raw_history_s,
+                &initial,
             )?);
         } else {
             log::info!(
-                "skipping {} ({:?}, irregular rate): marker streams come with the viewer (M7)",
+                "skipping {} ({:?}, irregular rate): markers are shown in the window, not here",
                 meta.name,
                 info.channel_format()
             );
@@ -53,7 +97,8 @@ pub fn run(
          {store_mb:.0} MB of sample stores",
         streams.len()
     );
-    print_loop(&streams, seconds);
+    let change = filters.refilter_after.map(|after| (after, spec));
+    print_loop(&streams, seconds, change);
     // Stop every thread and report the first error, if any.
     let mut result = Ok(());
     for s in streams {
@@ -66,7 +111,12 @@ pub fn run(
     result
 }
 
-fn print_loop(streams: &[Subscription], seconds: Option<f64>) {
+/// `change`: after this many seconds, switch to these filters.
+fn print_loop(
+    streams: &[Subscription],
+    seconds: Option<f64>,
+    mut change: Option<(f64, FilterSpec)>,
+) {
     let start = Instant::now();
     let mut cpu = CpuMeter::new();
     // Per stream: samples, missing and backward steps at the last print.
@@ -77,10 +127,23 @@ fn print_loop(streams: &[Subscription], seconds: Option<f64>) {
         if streams.iter().any(Subscription::is_finished) {
             return; // an ingest thread stopped with an error; reported by the caller
         }
+        if let Some((after, spec)) = &change
+            && start.elapsed().as_secs_f64() >= *after
+        {
+            for s in streams {
+                match s.set_filters(spec) {
+                    Ok(true) => {}
+                    Ok(false) => log::warn!("{}: filter queue full", s.meta.name),
+                    Err(e) => log::warn!("{}: {e}", s.meta.name),
+                }
+            }
+            println!("\nfilters changed: re-filtering the history");
+            change = None;
+        }
         let dt = prev_t.elapsed().as_secs_f64();
         prev_t = Instant::now();
         println!(
-            "\n{:<24} {:>5} {:>9} {:>10} {:>12} {:>8} {:>6} {:>11} {:>10}",
+            "\n{:<24} {:>5} {:>9} {:>10} {:>12} {:>8} {:>6} {:>11} {:>10} {:>16}",
             "stream",
             "ch",
             "rate Hz",
@@ -89,7 +152,8 @@ fn print_loop(streams: &[Subscription], seconds: Option<f64>) {
             "missing",
             "back",
             "latency ms",
-            "offset µs"
+            "offset µs",
+            "50 Hz raw→filt"
         );
         for (m, p) in streams.iter().zip(prev.iter_mut()) {
             let n = m.stats.samples.load(Ordering::Relaxed);
@@ -112,11 +176,13 @@ fn print_loop(streams: &[Subscription], seconds: Option<f64>) {
             }
             let lost = if m.stats.lost.load(Ordering::Relaxed) {
                 "  LOST"
+            } else if m.stats.refiltering.load(Ordering::Relaxed) {
+                "  re-filtering"
             } else {
                 ""
             };
             println!(
-                "{:<24} {:>5} {:>9.1} {:>10.0} {:>12} {:>8} {:>6} {:>11.1} {:>10.1}{lost}",
+                "{:<24} {:>5} {:>9.1} {:>10.0} {:>12} {:>8} {:>6} {:>11.1} {:>10.1} {:>16}{lost}",
                 m.meta.name,
                 m.meta.channels,
                 m.meta.rate,
@@ -126,6 +192,7 @@ fn print_loop(streams: &[Subscription], seconds: Option<f64>) {
                 back,
                 m.stats.latency() * 1e3,
                 m.stats.offset() * 1e6,
+                mains_text(m),
             );
             *p = [n, missing, back];
         }
@@ -140,4 +207,36 @@ fn print_loop(streams: &[Subscription], seconds: Option<f64>) {
             return;
         }
     }
+}
+
+/// Amplitude of 50 Hz in the last second of channel 0, raw → filtered: a
+/// check that the notch (and the rest of the filter path) is at work.
+fn mains_text(m: &Subscription) -> String {
+    let rate = m.meta.rate;
+    let n = rate.round() as usize;
+    let read = |plane| {
+        let r = m.store.plane(plane);
+        let end = r.written();
+        let mut v = vec![0.0f32; n];
+        (end >= n as u64 && r.read(0, end - n as u64, &mut v)).then(|| amplitude(&v, 50.0, rate))
+    };
+    match (
+        read(lslviz_core::Plane::Raw),
+        read(lslviz_core::Plane::Filtered),
+    ) {
+        (Some(raw), Some(filt)) if m.store.has_raw() => format!("{raw:.2} → {filt:.2}"),
+        (_, Some(filt)) => format!("{filt:.2}"),
+        _ => "–".into(),
+    }
+}
+
+/// Amplitude of the frequency `f` in `x` (a single DFT bin, Goertzel style).
+fn amplitude(x: &[f32], f: f64, rate: f64) -> f64 {
+    let w = std::f64::consts::TAU * f / rate;
+    let (mut re, mut im) = (0.0, 0.0);
+    for (k, &v) in x.iter().enumerate() {
+        re += f64::from(v) * (w * k as f64).cos();
+        im -= f64::from(v) * (w * k as f64).sin();
+    }
+    2.0 * re.hypot(im) / x.len() as f64
 }

@@ -91,6 +91,25 @@ pub struct Fns {
         timeout: f64,
         ec: *mut i32,
     ) -> c_ulong,
+    /// Returns the sample's timestamp, 0.0 if none arrived in time.
+    pub pull_sample_f: unsafe extern "C" fn(
+        inlet: InletPtr,
+        buffer: *mut f32,
+        buffer_elements: i32,
+        timeout: f64,
+        ec: *mut i32,
+    ) -> f64,
+    /// Returns the sample's timestamp, 0.0 if none arrived in time. Fills
+    /// `buffer` with strings that liblsl allocated: free each with
+    /// `destroy_string`.
+    pub pull_sample_str: unsafe extern "C" fn(
+        inlet: InletPtr,
+        buffer: *mut *mut c_char,
+        buffer_elements: i32,
+        timeout: f64,
+        ec: *mut i32,
+    ) -> f64,
+    pub destroy_string: unsafe extern "C" fn(*mut c_char),
     pub time_correction: unsafe extern "C" fn(InletPtr, timeout: f64, ec: *mut i32) -> f64,
     pub get_fullinfo: unsafe extern "C" fn(InletPtr, timeout: f64, ec: *mut i32) -> InfoPtr,
 }
@@ -153,6 +172,9 @@ impl Fns {
                 open_stream: sym(lib, path, "lsl_open_stream")?,
                 set_postprocessing: sym(lib, path, "lsl_set_postprocessing")?,
                 pull_chunk_f: sym(lib, path, "lsl_pull_chunk_f")?,
+                pull_sample_f: sym(lib, path, "lsl_pull_sample_f")?,
+                pull_sample_str: sym(lib, path, "lsl_pull_sample_str")?,
+                destroy_string: sym(lib, path, "lsl_destroy_string")?,
                 time_correction: sym(lib, path, "lsl_time_correction")?,
                 get_fullinfo: sym(lib, path, "lsl_get_fullinfo")?,
             })

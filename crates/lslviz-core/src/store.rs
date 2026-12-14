@@ -38,6 +38,14 @@
 //! overwrite part of what was read, that part is discarded
 //! ([`Reader::oldest_intact`]). Cost: one atomic store per chunk, one load per
 //! query.
+//!
+//! **Rewriting history (M9).** After a filter change the ingest thread
+//! re-filters the history and overwrites it in place
+//! ([`Writer::rewrite_interleaved`]), oldest first. It publishes how far it
+//! got ([`Reader::rewrites`]), so caches of query results recompute only the
+//! columns that changed. A reader that reads a range while it is being
+//! rewritten may get a mix of old and new values for that moment; the next
+//! query sees the new ones.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -85,6 +93,8 @@ impl Level {
 /// Everything shared between the writer and the readers. Only atomics and
 /// immutable sizes, so it is automatically `Sync` (shareable across threads).
 pub(crate) struct Shared {
+    /// Unique per store (see [`Reader::id`]).
+    id: u64,
     pub(crate) channels: usize,
     /// Samples kept per channel; a multiple of the top level's block size.
     pub(crate) capacity: usize,
@@ -99,6 +109,20 @@ pub(crate) struct Shared {
     /// End of the range the writer is about to store (≥ `written`).
     /// Announced *before* storing; see "Detecting a lapped reader" above.
     writing_to: AtomicU64,
+    /// Rewrites (see "Rewriting history"): a counter of started rewrites,
+    /// where the current one started and how far it got (`Release`).
+    rewrite_gen: AtomicU64,
+    rewrite_from: AtomicU64,
+    rewrite_to: AtomicU64,
+}
+
+/// Progress of the latest history rewrite, from [`Reader::rewrites`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rewrites {
+    /// Number of rewrites started so far (0: never rewritten).
+    pub generation: u64,
+    /// Samples rewritten by the latest one so far.
+    pub done: Range<u64>,
 }
 
 impl Shared {
@@ -107,6 +131,9 @@ impl Shared {
         &self.data[ch * self.capacity..(ch + 1) * self.capacity]
     }
 }
+
+/// Source of [`Reader::id`]s: a process-wide counter.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn atomic_zeros(n: usize) -> Box<[AtomicU32]> {
     (0..n).map(|_| AtomicU32::new(0)).collect()
@@ -172,6 +199,8 @@ impl Writer {
             .collect();
         let total = channels.checked_mul(capacity).expect("store too large");
         let shared = Arc::new(Shared {
+            // Relaxed: the counter only has to hand out distinct numbers.
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             channels,
             capacity,
             history,
@@ -179,6 +208,9 @@ impl Writer {
             levels,
             written: AtomicU64::new(0),
             writing_to: AtomicU64::new(0),
+            rewrite_gen: AtomicU64::new(0),
+            rewrite_from: AtomicU64::new(0),
+            rewrite_to: AtomicU64::new(0),
         });
         Writer {
             shared,
@@ -270,6 +302,120 @@ impl Writer {
     }
 }
 
+impl Writer {
+    /// Starts a rewrite of the history from sample `from` on (see
+    /// "Rewriting history" above). Readers learn about it through
+    /// [`Reader::rewrites`].
+    pub fn begin_rewrite(&mut self, from: u64) {
+        let sh = &*self.shared;
+        sh.rewrite_from.store(from, Ordering::Relaxed);
+        sh.rewrite_to.store(from, Ordering::Relaxed);
+        // Release: a reader that sees the new generation also sees `from`.
+        sh.rewrite_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Overwrites samples `start..` (already written) with the interleaved
+    /// `data` and recomputes the pyramid blocks they touch. Samples older
+    /// than the readable history are skipped. Then publishes the rewrite's
+    /// progress up to the end of `data`.
+    ///
+    /// **Hot path** (runs in slices between chunks): no allocation.
+    ///
+    /// # Panics
+    /// If the range reaches beyond the samples written so far.
+    pub fn rewrite_interleaved(&mut self, start: u64, data: &[f32]) {
+        let c = self.shared.channels;
+        debug_assert_eq!(data.len() % c, 0, "incomplete sample in chunk");
+        let n = (data.len() / c) as u64;
+        let end = start + n;
+        assert!(end <= self.written, "rewrite beyond the written samples");
+        let oldest = self.written.saturating_sub(self.shared.history as u64);
+        let skip = oldest.saturating_sub(start).min(n);
+        let from = start + skip;
+        if from < end {
+            self.store_samples(from, &data[skip as usize * c..]);
+            self.recompute_pyramid(from..end);
+        }
+        // Release: a reader that sees the progress also sees the new data.
+        self.shared.rewrite_to.store(end, Ordering::Release);
+    }
+
+    /// Stores interleaved `data` at samples `from..` of the rings (no
+    /// pyramid update).
+    fn store_samples(&self, from: u64, data: &[f32]) {
+        let sh = &*self.shared;
+        let c = sh.channels;
+        let cap = sh.capacity as u64;
+        for ch in 0..c {
+            let ring = sh.channel(ch);
+            let src = data[ch..].iter().step_by(c);
+            let mut pos = (from % cap) as usize;
+            for &x in src {
+                ring[pos].store(x.to_bits(), Ordering::Relaxed);
+                pos += 1;
+                if pos == sh.capacity {
+                    pos = 0;
+                }
+            }
+        }
+    }
+
+    /// Recomputes the pyramid entries over `range` (and the min/max of the
+    /// block still filling up, if `range` reaches into it) from the ring.
+    fn recompute_pyramid(&mut self, range: Range<u64>) {
+        let sh = &*self.shared;
+        let cap = sh.capacity as u64;
+        // Blocks that start before this are partly overwritten by newer
+        // samples (their slots belong to newer blocks): never touched.
+        let in_ring = self.written.saturating_sub(cap);
+        let block = BLOCK as u64;
+        let minmax = |ch: usize, from: u64, to: u64| {
+            let ring = sh.channel(ch);
+            let p = (from % cap) as usize; // blocks never wrap (cap % BLOCK == 0)
+            ring[p..p + (to - from) as usize]
+                .iter()
+                .fold(MinMax::EMPTY, |acc, x| {
+                    acc.include(f32::from_bits(x.load(Ordering::Relaxed)))
+                })
+        };
+        let blocks = range.start / block..(range.end - 1) / block + 1;
+        for ch in 0..sh.channels {
+            for b in blocks.clone() {
+                let (from, to) = (b * block, (b + 1) * block);
+                if from < in_ring {
+                    continue;
+                }
+                if to <= self.written {
+                    if let Some(level) = sh.levels.first() {
+                        level.set(ch, b, minmax(ch, from, to));
+                    }
+                } else {
+                    // The block still filling up: its min/max so far.
+                    self.partial[ch] = minmax(ch, from, self.written);
+                }
+            }
+        }
+        // Coarser levels, from their (already updated) children. Only
+        // complete blocks: an incomplete one is set when it completes.
+        let mut size = block;
+        for k in 1..sh.levels.len() {
+            let (child, level) = (&sh.levels[k - 1], &sh.levels[k]);
+            size *= FANOUT as u64;
+            for p in range.start / size..(range.end - 1) / size + 1 {
+                if p * size < in_ring || (p + 1) * size > self.written {
+                    continue;
+                }
+                for ch in 0..sh.channels {
+                    let first = p * FANOUT as u64;
+                    let mm = (first..first + FANOUT as u64)
+                        .fold(MinMax::EMPTY, |acc, i| acc.merge(child.get(ch, i)));
+                    level.set(ch, p, mm);
+                }
+            }
+        }
+    }
+}
+
 /// Stores a finished level-0 block and cascades up: whenever a block is the
 /// last of its group of `FANOUT`, its parent is complete too.
 #[inline]
@@ -303,6 +449,14 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// A number that identifies this store for the life of the process:
+    /// readers of the same store have the same id, different stores never
+    /// do (not even one allocated where a freed one was). Caches use it to
+    /// notice that they are fed from a different store.
+    pub fn id(&self) -> u64 {
+        self.shared.id
+    }
+
     /// Number of channels.
     pub fn channels(&self) -> usize {
         self.shared.channels
@@ -334,6 +488,23 @@ impl Reader {
     pub fn readable(&self) -> Range<u64> {
         let w = self.written();
         w.saturating_sub(self.shared.history as u64)..w
+    }
+
+    /// Progress of the latest history rewrite (see "Rewriting history").
+    pub fn rewrites(&self) -> Rewrites {
+        let sh = &*self.shared;
+        loop {
+            let generation = sh.rewrite_gen.load(Ordering::Acquire);
+            let from = sh.rewrite_from.load(Ordering::Relaxed);
+            let to = sh.rewrite_to.load(Ordering::Acquire);
+            // A rewrite started while we read: read again (rare).
+            if sh.rewrite_gen.load(Ordering::Acquire) == generation {
+                return Rewrites {
+                    generation,
+                    done: from..to.max(from),
+                };
+            }
+        }
     }
 
     /// Oldest sample index that the writer has not started to overwrite.
@@ -483,6 +654,75 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Checks every complete pyramid block still in the ring against
+    /// `all` (all samples ever written).
+    fn assert_pyramid(r: &Reader, all: &[[f32; 2]]) {
+        let written = all.len() as u64;
+        for (k, level) in r.shared.levels.iter().enumerate() {
+            let block = (BLOCK * FANOUT.pow(k as u32)) as u64;
+            let newest = written / block;
+            let oldest = written.saturating_sub(r.capacity() as u64).div_ceil(block);
+            for b in oldest..newest {
+                for ch in 0..2 {
+                    let lo = (b * block) as usize;
+                    let want = all[lo..lo + block as usize]
+                        .iter()
+                        .fold(MinMax::EMPTY, |a, s| a.include(s[ch]));
+                    assert_eq!(level.get(ch, b), want, "level {k} block {b} ch {ch}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rewrites_update_samples_pyramid_and_progress() {
+        let mut w = Writer::new(2, 5_000);
+        let r = w.reader();
+        let mut rng = Lcg(11);
+        let mut all: Vec<[f32; 2]> = Vec::new();
+        let mut push = |w: &mut Writer, all: &mut Vec<[f32; 2]>, n: usize| {
+            let mut chunk = Vec::new();
+            for _ in 0..n {
+                let s = [rng.next_f32(), rng.next_f32()];
+                chunk.extend_from_slice(&s);
+                all.push(s);
+            }
+            w.push_interleaved(&chunk);
+        };
+        push(&mut w, &mut all, 12_345); // ends inside a block
+        assert_eq!(r.rewrites().generation, 0);
+
+        // Rewrite from before the readable history (skipped) to the end,
+        // in irregular slices, with values far outside the old range.
+        let start = r.readable().start - 100;
+        w.begin_rewrite(start);
+        assert_eq!(r.rewrites().done, start..start);
+        let mut at = start;
+        for n in [1u64, 15, 333, 4_000, 10_000] {
+            let n = n.min(all.len() as u64 - at);
+            let new: Vec<f32> = (at..at + n)
+                .flat_map(|i| [i as f32 + 1e6, -(i as f32) - 1e6])
+                .collect();
+            // Rewriting allocates nothing.
+            assert_no_alloc(|| w.rewrite_interleaved(at, &new));
+            for i in at..at + n {
+                if i >= r.readable().start {
+                    all[i as usize] = [i as f32 + 1e6, -(i as f32) - 1e6];
+                }
+            }
+            at += n;
+            assert_eq!(r.rewrites().done, start..at);
+        }
+        assert_eq!(r.rewrites().generation, 1);
+        let mut out = [0.0f32; 2];
+        assert!(r.read(1, 10_000, &mut out));
+        assert_eq!(out, [-10_000.0 - 1e6, -10_001.0 - 1e6]);
+        assert_pyramid(&r, &all);
+        // The block that was still filling up completes correctly.
+        push(&mut w, &mut all, 500);
+        assert_pyramid(&r, &all);
     }
 
     #[test]

@@ -151,3 +151,47 @@ fn missing_library_gives_a_helpful_error() {
     // (If a system-wide liblsl exists, loading succeeds through the fallback,
     // which is also correct behaviour.)
 }
+
+#[test]
+#[ignore = "needs liblsl: run `cargo fetch-liblsl`, then `cargo test -p lslviz-lsl -- --ignored`"]
+fn string_markers_roundtrip() {
+    let lsl = lsl();
+    let source_id = format!("lslviz-markers-{}", std::process::id());
+    let info = StreamInfo::new(
+        &lsl,
+        "lslviz-test-markers",
+        "Markers",
+        1,
+        0.0,
+        ChannelFormat::String,
+        &source_id,
+    )
+    .expect("info");
+    let outlet = Outlet::new(&info, 0, 10).expect("outlet");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let found = loop {
+        let all = resolve_all(&lsl, 1.0).expect("resolve");
+        if let Some(i) = all.into_iter().find(|i| i.source_id() == source_id) {
+            break i;
+        }
+        assert!(Instant::now() < deadline, "own stream not discovered");
+    };
+    let mut inlet = Inlet::new(&found, 5, true).expect("inlet");
+    inlet.open(5.0).expect("open");
+    let mut out = Vec::new();
+    assert_eq!(
+        inlet.pull_sample_strings(&mut out, 0.0).expect("pull"),
+        None
+    );
+    let t = lsl.local_clock();
+    outlet.push_strings(&["stim ü"], t).expect("push");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let ts = loop {
+        if let Some(ts) = inlet.pull_sample_strings(&mut out, 0.2).expect("pull") {
+            break ts;
+        }
+        assert!(Instant::now() < deadline, "marker not received");
+    };
+    assert_eq!(out, ["stim ü"]);
+    assert!((ts - t).abs() < 1e-6, "timestamp {ts} vs {t}");
+}

@@ -15,7 +15,9 @@ clap.workspace = true
 log.workspace = true
 lslviz-log.workspace = true
 lslviz-core.workspace = true
+lslviz-dsp.workspace = true
 lslviz-lsl.workspace = true
+lslviz-render.workspace = true
 eframe.workspace = true
 
 [dev-dependencies]

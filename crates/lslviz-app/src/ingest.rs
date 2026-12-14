@@ -2,22 +2,31 @@
 //! statistics. Used by the window and by `dp-lslviz monitor`.
 //!
 //! ```text
-//! ingest thread ── Inlet::pull_chunk_f32 ──► Planes::push ──► raw + filtered planes
-//!       │                                          PlanesReader ◄── UI / printer
+//! ingest thread ── Inlet::pull_chunk_f32 ─┬──────────────► raw plane
+//!       │  ▲                               └─ Chain (CAR, filters) ─► filtered plane
+//!       │  └── filter commands (bounded queue) ◄── UI     PlanesReader ◄── UI / printer
 //!       └── Stats (atomics) ◄── UI / printer
 //! ```
 //!
-//! The thread and its owner share only atomics and the store, so nothing
-//! ever waits on a lock. The thread blocks inside liblsl (`pull` with a
+//! The thread and its owner share only atomics, the store and a bounded
+//! lock-free queue for filter changes, so nothing ever waits on a lock.
+//!
+//! **Filter changes (M9).** The window builds the new filter chain (that
+//! allocates) and sends it; the ingest thread swaps it in between chunks.
+//! With a raw plane it also re-filters the history from the raw data, in
+//! slices that take at most a quarter of the time the last chunk covered
+//! (≤ 10 ms), so ingest never falls behind: see `lslviz_core::planes`. The thread blocks inside liblsl (`pull` with a
 //! timeout), so an idle stream costs no CPU.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use lslviz_core::{GapCounter, Planes, PlanesReader};
+use lslviz_core::{GapCounter, Planes, PlanesReader, TimeMap, TimeWriter};
+use lslviz_dsp::{Chain, FilterSpec, SpecError};
 use lslviz_lsl::{ChannelDesc, Inlet, Lsl, LslError, StreamInfo};
 
 /// Stream properties as plain values, for display.
@@ -63,6 +72,8 @@ pub struct Stats {
     latency: AtomicU64,
     offset: AtomicU64,
     pub lost: AtomicBool,
+    /// A filter change is re-filtering the history.
+    pub refiltering: AtomicBool,
 }
 
 impl Stats {
@@ -74,6 +85,7 @@ impl Stats {
             latency: AtomicU64::new(f64::NAN.to_bits()),
             offset: AtomicU64::new(f64::NAN.to_bits()),
             lost: AtomicBool::new(false),
+            refiltering: AtomicBool::new(false),
         }
     }
     /// Seconds from the newest sample's timestamp to its arrival here.
@@ -97,6 +109,8 @@ pub struct Subscription {
     pub meta: StreamMeta,
     /// The stream's history: raw and filtered planes.
     pub store: PlanesReader,
+    /// Sample index ↔ time on this machine's clock.
+    pub time: TimeMap,
     pub stats: Arc<Stats>,
     /// Channel labels and types, set once by the ingest thread after it
     /// connects (they only come with the full metadata, which needs a
@@ -107,6 +121,8 @@ pub struct Subscription {
     /// thread may poll it every frame. (Python analogy: an attribute that
     /// starts as `None` and is assigned exactly once.)
     pub channels: Arc<OnceLock<Vec<ChannelDesc>>>,
+    /// Filter changes for the ingest thread.
+    commands: SyncSender<FilterCommand>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<Result<()>>>,
 }
@@ -114,7 +130,8 @@ pub struct Subscription {
 impl Subscription {
     /// Creates the store (`history_s` seconds of filtered and
     /// `raw_history_s` seconds of raw data; 0 = no raw plane) and starts the
-    /// ingest thread.
+    /// ingest thread, filtering with `filters` (if they don't fit the
+    /// stream, it starts unfiltered and logs why).
     /// `meta` is [`StreamMeta::of`] `info`, read beforehand (the window
     /// reads it on the discovery thread, so it never calls liblsl itself).
     ///
@@ -127,7 +144,15 @@ impl Subscription {
         meta: StreamMeta,
         history_s: f64,
         raw_history_s: f64,
+        filters: &FilterSpec,
     ) -> Result<Subscription> {
+        let chain = Chain::new(filters, meta.rate, meta.channels).unwrap_or_else(|e| {
+            log::warn!("{}: no filters: {e}", meta.name);
+            Chain::identity(meta.channels)
+        });
+        // A bounded queue: `try_send` and `try_recv` never block, and the
+        // window never queues more than a couple of changes.
+        let (commands, receiver) = sync_channel(2);
         let samples = |s: f64| (s * meta.rate).ceil() as usize;
         let raw = if raw_history_s > 0.0 {
             samples(raw_history_s).max(1)
@@ -136,6 +161,8 @@ impl Subscription {
         };
         let planes = Planes::new(meta.channels, samples(history_s).max(1), raw);
         let store = planes.reader();
+        let time_writer = TimeWriter::new(meta.rate);
+        let time = time_writer.reader();
         let stats = Arc::new(Stats::new());
         let stop = Arc::new(AtomicBool::new(false));
         let channels = Arc::new(OnceLock::new());
@@ -148,7 +175,13 @@ impl Subscription {
             std::thread::Builder::new()
                 .name(format!("ingest {name}"))
                 .spawn(move || {
-                    ingest(&lsl, &info, planes, &stop, &stats, &descs)
+                    let thread = Thread {
+                        stop: &stop,
+                        stats: &stats,
+                        channels: &descs,
+                        commands: receiver,
+                    };
+                    ingest(&lsl, &info, planes, time_writer, chain, thread)
                         .with_context(|| format!("ingest of {name}"))
                 })
                 .context("cannot start ingest thread")?
@@ -156,11 +189,30 @@ impl Subscription {
         Ok(Subscription {
             meta,
             store,
+            time,
             stats,
             channels,
+            commands,
             stop,
             thread: Some(thread),
         })
+    }
+
+    /// Changes the filters. Builds the new chain here (that allocates, so
+    /// not on the ingest thread) and hands it over; with a raw plane, the
+    /// ingest thread re-filters the history too. `Ok(false)`: the queue is
+    /// full (changes in quick succession); try again on the next frame.
+    pub fn set_filters(&self, filters: &FilterSpec) -> Result<bool, SpecError> {
+        let live = Chain::new(filters, self.meta.rate, self.meta.channels)?;
+        // The re-filter needs its own instance: it starts at the oldest
+        // sample, while `live` starts at the newest.
+        let rebuild = self.store.has_raw().then(|| live.clone());
+        match self.commands.try_send(FilterCommand { live, rebuild }) {
+            Ok(()) => Ok(true),
+            Err(TrySendError::Full(_)) => Ok(false),
+            // The thread has ended; the window notices and reconnects.
+            Err(TrySendError::Disconnected(_)) => Ok(true),
+        }
     }
 
     /// True once the ingest thread has ended (only on errors or `stop`).
@@ -187,16 +239,45 @@ impl Drop for Subscription {
 /// How often the ingest thread refreshes the clock offset.
 const OFFSET_INTERVAL: Duration = Duration::from_secs(5);
 
+/// A filter change, built by the window.
+struct FilterCommand {
+    /// Filters new chunks from now on.
+    live: Chain,
+    /// Re-filters the history (only with a raw plane).
+    rebuild: Option<Chain>,
+}
+
+/// What the ingest thread shares with its [`Subscription`].
+struct Thread<'a> {
+    stop: &'a AtomicBool,
+    stats: &'a Stats,
+    channels: &'a OnceLock<Vec<ChannelDesc>>,
+    commands: Receiver<FilterCommand>,
+}
+
+/// A re-filter in progress, for its log line.
+struct Refilter {
+    chain: Chain,
+    started: Instant,
+    busy: Duration,
+}
+
 /// The ingest thread. **Hot path** inside the loop: no allocation (buffers
 /// are made once, before it); logging only on state changes.
 fn ingest(
     lsl: &Lsl,
     info: &StreamInfo,
     mut planes: Planes,
-    stop: &AtomicBool,
-    stats: &Stats,
-    channels: &OnceLock<Vec<ChannelDesc>>,
+    mut time: TimeWriter,
+    mut live: Chain,
+    shared: Thread,
 ) -> Result<()> {
+    let Thread {
+        stop,
+        stats,
+        channels,
+        commands,
+    } = shared;
     let c = info.channel_count();
     let rate = info.nominal_srate();
     let name = info.name();
@@ -231,10 +312,62 @@ fn ingest(
     let mut gaps = GapCounter::new(rate);
     let max = ((rate * 0.1) as usize).max(64); // up to 100 ms per pull
     let mut data = vec![0.0f32; max * c];
+    let mut filtered = vec![0.0f32; max * c];
     let mut ts = vec![0.0f64; max];
+    let mut refilter: Option<Refilter> = None;
+    // Seconds of signal the last pull covered (the timeout when empty).
+    let mut covered_s: f64 = 0.2;
     while !stop.load(Ordering::Relaxed) {
+        // A filter change: only the newest one counts.
+        if let Some(cmd) = commands.try_iter().last() {
+            live = cmd.live;
+            refilter = cmd
+                .rebuild
+                .filter(|_| planes.start_refilter())
+                .map(|chain| Refilter {
+                    chain,
+                    started: Instant::now(),
+                    busy: Duration::ZERO,
+                });
+            stats
+                .refiltering
+                .store(refilter.is_some(), Ordering::Relaxed);
+            log::info!(
+                "{name}: filters changed{}",
+                if refilter.is_some() {
+                    ", re-filtering the history"
+                } else {
+                    " (new data only)"
+                }
+            );
+        }
+        // Re-filter the next part of the history: at most a quarter of the
+        // time the last pull covered (a 25 % duty cycle), and at most 10 ms
+        // in one go. liblsl buffers seconds, so nothing is lost meanwhile.
+        if let Some(r) = &mut refilter {
+            let t0 = Instant::now();
+            let deadline = t0 + Duration::from_secs_f64((covered_s * 0.25).clamp(2e-4, 1e-2));
+            let mut done = false;
+            while !done && Instant::now() < deadline {
+                done = planes.refilter_step(|d| r.chain.process(d));
+            }
+            r.busy += t0.elapsed();
+            if done && let Some(r) = refilter.take() {
+                log::info!(
+                    "{name}: history re-filtered: {:.0} ms of work over {:.1} s",
+                    r.busy.as_secs_f64() * 1e3,
+                    r.started.elapsed().as_secs_f64()
+                );
+                // Its state continues the live stream seamlessly.
+                live = r.chain;
+                stats.refiltering.store(false, Ordering::Relaxed);
+            }
+        }
         let n = match inlet.pull_chunk_f32(&mut data, &mut ts, 0.2) {
-            Ok(n) => n,
+            Ok(n) => {
+                covered_s = if n == 0 { 0.2 } else { n as f64 / rate };
+                n
+            }
             Err(LslError::Lost) => {
                 if !was_lost {
                     log::warn!("{name}: connection lost, waiting for the source to return");
@@ -250,9 +383,16 @@ fn ingest(
             continue; // timeout: nothing arrived in 200 ms
         }
         let chunk = &data[..n * c];
-        // No filters yet (M9): both planes get the same data. Then the
-        // filtered plane gets the DSP output of this chunk instead.
-        planes.push(chunk, chunk);
+        // Anchor the chunk on this machine's clock (usually a no-op).
+        time.add_chunk(planes.written(), ts[0] + offset);
+        if live.is_identity() {
+            planes.push(chunk, chunk);
+        } else {
+            let out = &mut filtered[..n * c];
+            out.copy_from_slice(chunk);
+            live.process(out);
+            planes.push(chunk, out);
+        }
         gaps.feed(&ts[..n]);
         stats.samples.fetch_add(n as u64, Ordering::Relaxed);
         stats.missing.store(gaps.missing, Ordering::Relaxed);

@@ -1344,8 +1344,10 @@ dependencies = [
  "eframe",
  "log",
  "lslviz-core",
+ "lslviz-dsp",
  "lslviz-log",
  "lslviz-lsl",
+ "lslviz-render",
  "lslviz-testutil",
 ]
 
@@ -1359,6 +1361,9 @@ dependencies = [
 [[package]]
 name = "lslviz-dsp"
 version = "0.1.0"
+dependencies = [
+ "lslviz-testutil",
+]
 
 [[package]]
 name = "lslviz-log"
@@ -1376,6 +1381,18 @@ dependencies = [
  "log",
  "lslviz-testutil",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "lslviz-render"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "log",
+ "lslviz-core",
+ "lslviz-testutil",
+ "pollster",
+ "wgpu",
 ]
 
 [[package]]

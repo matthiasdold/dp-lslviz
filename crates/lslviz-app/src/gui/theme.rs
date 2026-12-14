@@ -56,6 +56,15 @@ pub const OK: Token = Token::rgb(0x4ADE80, 0x15803D);
 /// Waiting, lost, frozen; later also event markers (labels need 4.5:1).
 pub const WARN: Token = Token::rgb(0xF2C46D, 0x9A6412);
 
+/// Event markers, one colour per marker stream (in order of discovery; the
+/// first is UI.md's amber). Labels need 4.5:1 against [`SURFACE`].
+pub const MARKERS: [Token; 4] = [
+    Token::rgb(0xF2C46D, 0x9A6412), // amber
+    Token::rgb(0xF0A6CA, 0xA3185E), // pink
+    Token::rgb(0x7DD3C0, 0x0F6E5C), // teal
+    Token::rgb(0xC4B5FD, 0x5B3FC4), // violet
+];
+
 /// Theme choice, stored per machine (`settings.yaml`, later) and never in a
 /// workspace, so sharing a workspace never changes someone else's theme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

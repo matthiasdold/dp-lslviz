@@ -280,8 +280,10 @@ fn run_markers(lsl: &Lsl, t0: f64, stop: &AtomicBool) -> Result<()> {
 }
 
 /// One second of interleaved test signal in µV, periodic so it can loop:
-/// a sine of 5–24 Hz (different per channel), 50 Hz mains (for the notch
-/// filter later), noise, and a bump at 0.5 s (aligned with the markers).
+/// a sine of 5–24 Hz (different per channel), 50 Hz mains plus its third
+/// harmonic (for the notch), a DC offset of 0–90 µV per channel (for the
+/// high-pass), noise, and a bump at 0.5 s (aligned with the markers). The
+/// mains and the bump are the same on every channel, so CAR removes them.
 fn one_second_of_signal(channels: usize, rate: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(channels * rate);
     let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -295,7 +297,9 @@ fn one_second_of_signal(channels: usize, rate: usize) -> Vec<f32> {
                 .wrapping_add(1442695040888963407);
             let noise = ((rng >> 40) as f64 / (1u64 << 24) as f64 - 0.5) * 10.0;
             let f = 5.0 + (c % 20) as f64;
-            let v = 20.0 * (tau * f * t).sin() + 5.0 * (tau * 50.0 * t).sin() + noise + bump;
+            let mains = 5.0 * (tau * 50.0 * t).sin() + 2.0 * (tau * 150.0 * t).sin();
+            let offset = 30.0 * (c % 4) as f64;
+            let v = offset + 20.0 * (tau * f * t).sin() + mains + noise + bump;
             out.push(v as f32);
         }
     }

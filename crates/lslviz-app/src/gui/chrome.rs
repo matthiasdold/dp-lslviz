@@ -18,10 +18,26 @@ use super::streams::Status;
 use super::theme::{ACCENT, OK, ThemeChoice, WARN};
 use super::timeseries::{fmt_sig, rate_text};
 use super::{AddTile, App, HISTORY_S, Panel, Pick, PlaceChoice, Tab, WINDOWS_S, dropdown};
+use lslviz_dsp::chain::MAX_FRACTION;
+use lslviz_dsp::{Notch, NotchPlan};
 
-const M7: &str = "Markers arrive in milestone M7";
+/// A frequency field for the Filters panel. Returns `true` when an edit is
+/// finished (typed and confirmed, or a drag released): the filters are
+/// rebuilt then, not on every frame of a drag.
+fn hz_field(ui: &mut Ui, value: &mut f64, max: f64, enabled: bool) -> bool {
+    let speed = (*value * 0.01).max(0.001);
+    let r = ui.add_enabled(
+        enabled,
+        egui::DragValue::new(value)
+            .range(0.01..=max.floor())
+            .speed(speed)
+            .max_decimals(2)
+            .suffix(" Hz"),
+    );
+    r.drag_stopped() || (r.changed() && !r.dragged())
+}
+
 const M8: &str = "XDF playback arrives in milestone M8";
-const M9: &str = "Filters and CAR arrive in milestone M9";
 const M10: &str = "PSD and TFR tiles arrive in milestone M10";
 const LATER: &str = "Workspace files (YAML) come in a later round";
 
@@ -160,8 +176,17 @@ impl App {
 
             ui.weak("Mains");
             for hz in [50, 60] {
-                ui.selectable_value(&mut self.mains_hz, hz, format!("{hz} Hz"))
-                    .on_hover_text("Mains frequency for the notch filter (M9)");
+                if ui
+                    .selectable_value(&mut self.mains_hz, hz, format!("{hz} Hz"))
+                    .on_hover_text("Mains frequency for the notch filter")
+                    .changed()
+                {
+                    for s in &mut self.slots {
+                        if s.filter_ui.notch {
+                            s.commit_filters(f64::from(hz));
+                        }
+                    }
+                }
             }
             ui.separator();
 
@@ -210,7 +235,10 @@ impl App {
 
             let m = &self.meter;
             let fps = if self.tab == Tab::Viz {
-                format!("{:.0} fps · UI {:.2} ms", m.fps, m.ui_ms)
+                format!(
+                    "{:.0} fps · UI {:.2} ms (tiles {:.2})",
+                    m.fps, m.ui_ms, m.tiles_ms
+                )
             } else {
                 "– fps (Viz hidden)".to_string()
             };
@@ -225,7 +253,12 @@ impl App {
                 .and_then(|s| s.resident_bytes())
                 .map_or("n/a".into(), |b| format!("{:.0} MB", b as f64 / 1e6));
             ui.label(format!("{fps} · CPU {cpu} · RAM {rss}"))
-                .on_hover_text("This process: CPU in % of one core, resident memory");
+                .on_hover_text(
+                    "UI: CPU time per frame in our code (tiles: the part spent in the tiles; \
+                     the rest is panels, bars and egui's own layout). Not included: egui's \
+                     tessellation and GPU submission after the frame.\n\
+                     CPU: this process in % of one core. RAM: resident memory.",
+                );
             ui.separator();
 
             if let Some(g) = &self.gpu {
@@ -324,6 +357,25 @@ impl App {
                     ui.colored_label(colour, note);
                     ui.end_row();
                 }
+                for m in &mut self.marker_slots {
+                    let (dot, colour) = match m.status() {
+                        Status::Live => ("●", OK.get(dark)),
+                        Status::Lost | Status::Waiting => ("◌", WARN.get(dark)),
+                    };
+                    ui.colored_label(colour, dot);
+                    ui.label(&m.meta.name);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {} ch · markers",
+                            m.meta.stream_type, m.meta.channels
+                        ))
+                        .monospace()
+                        .weak(),
+                    );
+                    ui.checkbox(&mut m.shown, "shown")
+                        .on_hover_text("Draw this stream's markers in every time-series tile");
+                    ui.end_row();
+                }
                 for f in &self.found {
                     ui.weak("○");
                     ui.label(&f.meta.name);
@@ -339,8 +391,7 @@ impl App {
                     );
                     ui.horizontal(|ui| {
                         if !f.is_trace {
-                            ui.add_enabled(false, Button::new("+ Tile"))
-                                .on_disabled_hover_text(M7);
+                            ui.weak("markers");
                         } else if let Some(r) = &reference {
                             for (choice, label, side) in [
                                 (PlaceChoice::RightOfSelected, "+ → Right", "right of"),
@@ -378,6 +429,7 @@ impl App {
         };
         ui.separator();
         let filter = self.channel_filter.to_lowercase();
+        let mains = f64::from(self.mains_hz);
         let group_channels = &mut self.group_channels;
         let Some(slot) = self.slots.iter_mut().find(|s| s.id == sid) else {
             return;
@@ -466,12 +518,28 @@ impl App {
                 slot.visible().len(),
                 slot.meta.channels
             ));
-            ui.add_enabled(false, Button::new("exclude from CAR…").small())
-                .on_disabled_hover_text(M9);
         });
+        // CAR exclusions: set from a channel's right-click menu in a tile.
+        let excluded = &slot.filter_ui.car_exclude;
+        if !excluded.is_empty() {
+            let names: Vec<&str> = excluded
+                .iter()
+                .filter_map(|&ch| slot.labels.get(ch).map(String::as_str))
+                .collect();
+            let mut clear = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(format!("excluded from CAR: {}", names.join(" ")));
+                clear = ui.small_button("include all").clicked();
+            });
+            if clear {
+                slot.filter_ui.car_exclude.clear();
+                slot.commit_filters(mains);
+            }
+        }
     }
 
     fn filters_panel(&mut self, ui: &mut Ui) {
+        let dark = ui.visuals().dark_mode;
         ui.set_width(460.0);
         ui.label(RichText::new("FILTERS").small().strong());
         // Re-filtering the history needs the raw plane (docs: Architecture §1.3).
@@ -484,46 +552,66 @@ impl App {
         } else {
             format!("Per stream. Changes re-filter the last {raw} s (the raw history).")
         });
+        ui.weak("Causal (as live): filters delay the signal a little, as any real-time filter.");
         ui.add_space(6.0);
         if self.slots.is_empty() {
             ui.weak("No streams shown.");
         }
-        let mains = self.mains_hz;
-        for s in &self.slots {
+        let mains = f64::from(self.mains_hz);
+        for s in &mut self.slots {
             ui.label(RichText::new(&s.meta.name).strong());
-            // Comb filter when fs / f0 is an integer (all harmonics in one
-            // filter), otherwise a biquad cascade (Brainstorm §5.9).
-            let ratio = s.meta.rate / f64::from(mains);
-            let notch = if ratio.fract() == 0.0 {
-                format!("comb, all harmonics (fs / {mains} = {ratio:.0})")
-            } else {
-                format!("biquads up to a harmonic limit (fs / {mains} = {ratio:.1})")
+            let max = MAX_FRACTION * s.meta.rate;
+            let notch = match NotchPlan::for_rate(Notch::new(mains), s.meta.rate) {
+                NotchPlan::Comb { delay } => {
+                    format!("comb: all harmonics (fs / {mains} = {delay})")
+                }
+                NotchPlan::Biquads { count, up_to_hz } => {
+                    format!("{count} biquads, harmonics up to {up_to_hz:.0} Hz")
+                }
             };
-            ui.add_enabled_ui(false, |ui| {
-                egui::Grid::new(("filters", s.id))
-                    .num_columns(2)
-                    .spacing([12.0, 4.0])
-                    .show(ui, |ui| {
-                        let mut off = false;
-                        ui.checkbox(&mut off, "High-pass");
-                        ui.label("1.0 Hz");
-                        ui.end_row();
-                        ui.checkbox(&mut off, "Band-pass");
-                        ui.label("1 – 200 Hz");
-                        ui.end_row();
-                        ui.checkbox(&mut off, format!("Notch {mains} Hz"));
-                        ui.label(notch);
-                        ui.end_row();
-                        ui.checkbox(&mut off, "CAR");
-                        ui.label("common average reference");
-                        ui.end_row();
-                    });
-            })
-            .response
-            .on_disabled_hover_text(M9);
+            let f = &mut s.filter_ui;
+            let mut commit = false;
+            egui::Grid::new(("filters", s.id))
+                .num_columns(2)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    commit |= ui.checkbox(&mut f.car, "CAR").changed();
+                    ui.weak("subtract the mean of all channels");
+                    ui.end_row();
+                    commit |= ui
+                        .checkbox(&mut f.high_pass, "High-pass")
+                        .on_hover_text("4th-order Butterworth. With a low-pass: a band-pass")
+                        .changed();
+                    commit |= hz_field(ui, &mut f.high_pass_hz, max, f.high_pass);
+                    ui.end_row();
+                    commit |= ui
+                        .checkbox(&mut f.low_pass, "Low-pass")
+                        .on_hover_text("4th-order Butterworth. With a high-pass: a band-pass")
+                        .changed();
+                    commit |= hz_field(ui, &mut f.low_pass_hz, max, f.low_pass);
+                    ui.end_row();
+                    commit |= ui
+                        .checkbox(&mut f.notch, format!("Notch {mains} Hz"))
+                        .on_hover_text(
+                            "Mains and its harmonics, 2 Hz wide; keeps DC. Mains: quick bar",
+                        )
+                        .changed();
+                    ui.weak(notch);
+                    ui.end_row();
+                });
+            if commit {
+                s.commit_filters(mains);
+            }
+            if let Some(e) = &s.filter_error {
+                ui.colored_label(WARN.get(dark), e);
+            } else if s.refiltering() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("re-filtering the history…");
+                });
+            }
             ui.add_space(6.0);
         }
-        ui.weak(M9);
     }
 
     fn display_panel(&mut self, ui: &mut Ui) {
@@ -563,9 +651,21 @@ impl App {
                 ui.checkbox(&mut self.axis_labels, "time axis under each tile");
                 ui.end_row();
 
+                ui.label("Trace renderer");
+                let available = self.gpu.as_ref().is_some_and(|g| g.traces.is_some());
+                ui.add_enabled(
+                    available,
+                    egui::Checkbox::new(&mut self.gpu_traces, "GPU (new columns only)"),
+                )
+                .on_hover_text(
+                    "Off: egui meshes rebuilt every frame (the old renderer, for comparison)",
+                )
+                .on_disabled_hover_text("This GPU can't run the trace renderer; using egui meshes");
+                ui.end_row();
+
                 ui.label("Markers");
-                ui.add_enabled(false, egui::Checkbox::new(&mut true.clone(), "vertical lines with labels"))
-                    .on_disabled_hover_text(M7);
+                ui.checkbox(&mut self.show_markers, "vertical lines with labels")
+                    .on_hover_text("All marker streams, in every time-series tile. Per stream: Streams panel");
                 ui.end_row();
 
                 ui.label("Sequential map");

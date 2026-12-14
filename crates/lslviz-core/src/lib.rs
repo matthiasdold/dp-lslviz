@@ -13,8 +13,11 @@
 //!   its raw timestamps ([`GapCounter`]).
 //! - [`query`]: reduces a sample range to one min/max pair per pixel column
 //!   ([`Reader::columns`]). This is the only data the renderer ever sees.
-//! - Planned: `time`, mapping sample index ↔ `f64` time with per-chunk
-//!   anchors (`t = a + b·n`), never one timestamp per sample.
+//! - [`markers`]: the recent `(time, label)` events of a marker stream,
+//!   in a fixed lock-free ring ([`MarkerWriter`], [`MarkerLog`]).
+//! - [`time`]: sample index ↔ `f64` time on this machine's clock, from
+//!   sparse anchors (`t = t_k + (n − n_k) / rate`), never one timestamp per
+//!   sample ([`TimeWriter`], [`TimeMap`]).
 //!
 //! Everything here works in **absolute sample indices** (`u64`, counted from
 //! the first sample of the stream), never in time. That keeps the hot paths
@@ -24,15 +27,19 @@
 //! it fast to compile, and testable and benchmarkable on any machine.
 
 pub mod gaps;
+pub mod markers;
 mod minmax;
 pub mod planes;
 pub mod query;
 pub mod store;
+pub mod time;
 
 pub use gaps::GapCounter;
+pub use markers::{MarkerLog, MarkerWriter};
 pub use minmax::MinMax;
 pub use planes::{Plane, Planes, PlanesReader};
-pub use store::{Reader, Writer};
+pub use store::{Reader, Rewrites, Writer};
+pub use time::{TimeMap, TimeWriter};
 
 // Tests of this crate run with a counting allocator so they can check that
 // hot paths don't allocate (see `lslviz-testutil`).

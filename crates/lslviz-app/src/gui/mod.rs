@@ -48,15 +48,17 @@ use eframe::egui::{
 use eframe::egui_wgpu::{self, WgpuSetup, WgpuSetupCreateNew};
 use eframe::wgpu::{self, PowerPreference};
 use lslviz_lsl::Lsl;
+use lslviz_render::TraceRenderer;
 
 use crate::discovery::{Discovery, Found};
 use crate::ingest::Subscription;
+use crate::markers::MarkerSubscription;
 use crate::telemetry::Sampler;
 use colour::{Colormap, ColourMode};
 use layout::{Grid, Place, TileId, drop_target};
-use streams::{Slot, StreamId};
-use theme::{ACCENT, CANVAS, ThemeChoice};
-use timeseries::{Action, DrawCtx, TimeSeriesTile};
+use streams::{MarkerSlot, Slot, StreamId};
+use theme::{ACCENT, CANVAS, MARKERS, ThemeChoice};
+use timeseries::{Action, DrawCtx, MarkerView, TimeSeriesTile};
 
 /// Seconds of (filtered) history kept per stream: the longest window.
 /// The raw history is `--raw-history`, at most this.
@@ -66,6 +68,9 @@ const WINDOWS_S: [f64; 6] = [0.5, 1.0, 2.0, 5.0, 10.0, 20.0];
 const MIN_WINDOW_S: f64 = 0.1;
 /// Space between tiles, in points.
 const GAP: f32 = 10.0;
+/// Samples per pixel of the window (1: no MSAA; traces are pixel columns
+/// anyway).
+const MSAA_SAMPLES: u32 = 1;
 /// How often discovery looks again while something is missing.
 const LOOKUP_EVERY: Duration = Duration::from_secs(3);
 
@@ -84,6 +89,10 @@ pub fn run(lsl: Result<Lsl, String>, raw_history_s: f64) -> anyhow::Result<()> {
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([720.0, 420.0]),
         renderer: eframe::Renderer::Wgpu,
+        // No MSAA and no depth buffer (the defaults, stated because the
+        // trace pipeline must match egui's render pass).
+        multisampling: MSAA_SAMPLES as u16,
+        depth_buffer: 0,
         wgpu_options: egui_wgpu::WgpuConfiguration {
             wgpu_setup: WgpuSetup::CreateNew(setup),
             ..Default::default()
@@ -109,6 +118,12 @@ pub struct TimeAxis {
     pub frozen: bool,
     /// While frozen: seconds panned back from the moment of freezing.
     pub pan_s: f64,
+    /// The time at the right edge of every tile this frame, on this
+    /// machine's clock: the newest sample of any stream when live, the
+    /// freeze time minus the pan when frozen. `None` before any data.
+    pub end_t: Option<f64>,
+    /// The time the view was frozen at.
+    pub frozen_at: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +167,9 @@ struct Gpu {
     /// A CPU (software) adapter: llvmpipe, lavapipe, WARP.
     software: bool,
     high_perf: bool,
+    /// The trace renderer (M6); `None` if the adapter can't run it, then
+    /// tiles draw egui meshes.
+    traces: Option<TraceRenderer>,
 }
 
 struct App {
@@ -168,6 +186,10 @@ struct App {
     auto_add: bool,
 
     slots: Vec<Slot>,
+    /// Marker streams: subscribed when found, drawn in every tile (U4).
+    marker_slots: Vec<MarkerSlot>,
+    /// Display panel: draw markers at all.
+    show_markers: bool,
     next_stream: StreamId,
     tiles: BTreeMap<TileId, TimeSeriesTile>,
     next_tile: TileId,
@@ -199,6 +221,9 @@ struct App {
     fps_cap: f64,
     line_px: f32,
     axis_labels: bool,
+    /// Draw traces with the GPU renderer (when available). Off: egui meshes,
+    /// for comparison and as the fallback.
+    gpu_traces: bool,
 
     gpu: Option<Gpu>,
     high_perf: bool,
@@ -240,6 +265,8 @@ impl App {
             next_lookup: None,
             auto_add: true,
             slots: Vec::new(),
+            marker_slots: Vec::new(),
+            show_markers: true,
             next_stream: 1,
             tiles: BTreeMap::new(),
             next_tile: 1,
@@ -259,6 +286,8 @@ impl App {
                 sweep: false,
                 frozen: false,
                 pan_s: 0.0,
+                end_t: None,
+                frozen_at: None,
             },
             mains_hz: 50,
             colour: ColourMode::Uniform,
@@ -268,6 +297,7 @@ impl App {
             fps_cap: 60.0,
             line_px: 1.0,
             axis_labels: true,
+            gpu_traces: true,
             gpu: None,
             high_perf,
             meter: Meter::new(),
@@ -306,8 +336,23 @@ impl App {
             Ok(found) => {
                 self.lookup_error = None;
                 // Reconnect slots that wait for their stream; list the rest.
+                // Marker streams are subscribed right away.
                 let mut rest = Vec::new();
+                let mut known_markers = Vec::new();
                 for f in found {
+                    if !f.is_trace {
+                        match self.marker_slots.iter().position(|m| m.matches(&f)) {
+                            Some(i) if self.marker_slots[i].sub.is_none() => {
+                                self.subscribe_markers(i, f);
+                            }
+                            Some(_) => known_markers.push(f),
+                            None => {
+                                self.marker_slots.push(MarkerSlot::new(f.meta.clone()));
+                                self.subscribe_markers(self.marker_slots.len() - 1, f);
+                            }
+                        }
+                        continue;
+                    }
                     match self
                         .slots
                         .iter()
@@ -323,6 +368,7 @@ impl App {
                     .partition(|f| self.slots.iter().any(|s| s.matches(f)));
                 if let Some(d) = &self.discovery {
                     d.recycle(shown);
+                    d.recycle(known_markers);
                 }
                 self.set_found(rest);
                 if self.auto_add && self.tiles.is_empty() {
@@ -347,7 +393,8 @@ impl App {
     fn schedule_lookup(&mut self) {
         let wanted = self.tiles.is_empty()
             || self.panel == Some(Panel::Streams)
-            || self.slots.iter().any(|s| s.sub.is_none());
+            || self.slots.iter().any(|s| s.sub.is_none())
+            || self.marker_slots.iter().any(|m| m.sub.is_none());
         self.next_lookup = wanted.then(|| Instant::now() + LOOKUP_EVERY);
     }
 
@@ -355,12 +402,20 @@ impl App {
         let Ok(lsl) = &self.lsl else { return };
         let raw_s = self.raw_history_s;
         let slot = &mut self.slots[slot];
-        match Subscription::start(lsl, found.info, found.meta.clone(), HISTORY_S, raw_s) {
+        let filters = &slot.filters;
+        match Subscription::start(
+            lsl,
+            found.info,
+            found.meta.clone(),
+            HISTORY_S,
+            raw_s,
+            filters,
+        ) {
             Ok(s) => {
+                slot.filters_pending = false;
                 slot.meta = found.meta;
                 slot.sub = Some(s);
                 slot.error = None;
-                slot.frozen_end = None;
             }
             Err(e) => slot.error = Some(format!("{e:#}")),
         }
@@ -381,8 +436,32 @@ impl App {
                 ended = true;
             }
         }
+        for m in &mut self.marker_slots {
+            if m.sub.as_ref().is_some_and(MarkerSubscription::is_finished)
+                && let Some(sub) = m.sub.take()
+            {
+                if let Err(e) = sub.finish() {
+                    log::error!("{e:#}");
+                    m.error = Some(format!("{e:#}"));
+                }
+                ended = true;
+            }
+        }
         if ended {
             self.schedule_lookup();
+        }
+    }
+
+    fn subscribe_markers(&mut self, i: usize, found: Found) {
+        let m = &mut self.marker_slots[i];
+        // `found.info` moves to the marker thread, which frees it there.
+        match MarkerSubscription::start(found.info, &found.meta) {
+            Ok(s) => {
+                m.meta = found.meta;
+                m.sub = Some(s);
+                m.error = None;
+            }
+            Err(e) => m.error = Some(format!("{e:#}")),
         }
     }
 
@@ -471,9 +550,41 @@ impl App {
     fn set_frozen(&mut self, frozen: bool) {
         self.time.frozen = frozen;
         self.time.pan_s = 0.0;
-        for s in &mut self.slots {
-            s.frozen_end = frozen.then(|| s.written());
+        self.time.frozen_at = if frozen { self.time.end_t } else { None };
+    }
+
+    /// The newest sample time of any stream (one sample period after the
+    /// newest sample's timestamp, on this machine's clock).
+    fn newest_time(&self) -> Option<f64> {
+        self.slots
+            .iter()
+            .filter_map(|s| {
+                let sub = s.sub.as_ref()?;
+                let w = sub.store.written().checked_sub(1)?;
+                Some(sub.time.time_at(w)? + 1.0 / s.meta.rate)
+            })
+            .reduce(f64::max)
+    }
+
+    /// Sets this frame's `time.end_t` (U3: one time axis for all tiles).
+    fn update_end_time(&mut self) {
+        if self.time.frozen {
+            // Frozen before any data arrived: freeze at the first data.
+            if self.time.frozen_at.is_none() {
+                self.time.frozen_at = self.newest_time();
+            }
+            self.time.end_t = self.time.frozen_at.map(|f| f - self.time.pan_s);
+            return;
         }
+        let newest = self.newest_time();
+        // Never step back by a little: a stream's anchors carry a few ms of
+        // jitter, and moving the view back and forth by one column would
+        // flicker. A real jump back (a source restarted with another clock)
+        // is followed.
+        self.time.end_t = match (self.time.end_t, newest) {
+            (Some(prev), Some(n)) if n < prev && prev - n < 1.0 => Some(prev),
+            (_, n) => n,
+        };
     }
 
     /// Pans by `d` seconds (positive: back in time). Freezes first.
@@ -488,14 +599,17 @@ impl App {
     /// history: of its stream, in the plane it shows (the raw history may
     /// be shorter than the filtered one).
     fn max_pan(&self) -> f64 {
+        let Some(frozen_at) = self.time.frozen_at else {
+            return 0.0;
+        };
         self.tiles
             .values()
             .filter_map(|t| {
-                let slot = self.slot(t.stream)?;
-                let sub = slot.sub.as_ref()?;
-                let end = slot.frozen_end?;
-                let oldest = sub.store.plane(t.input).readable().start;
-                Some(end.saturating_sub(oldest) as f64 / slot.meta.rate - self.time.window_s)
+                let sub = self.slot(t.stream)?.sub.as_ref()?;
+                let oldest = sub
+                    .time
+                    .time_at(sub.store.plane(t.input).readable().start)?;
+                Some(frozen_at - oldest - self.time.window_s)
             })
             .fold(HISTORY_S, f64::min)
             .max(0.0)
@@ -584,7 +698,26 @@ impl App {
         }
         let dark = ui.visuals().dark_mode;
         let rects = self.grid.rects(area, GAP);
+        // Shown marker streams, one label row each (U4: every tile).
+        let markers: Vec<MarkerView> = if self.show_markers {
+            self.marker_slots
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.shown)
+                .filter_map(|(i, m)| Some((i, m, m.sub.as_ref()?)))
+                .enumerate()
+                .map(|(row, (i, m, sub))| MarkerView {
+                    log: &sub.log,
+                    name: &m.meta.name,
+                    colour: MARKERS[i % MARKERS.len()].get(dark),
+                    row,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let cx = DrawCtx {
+            markers: &markers,
             time: &self.time,
             colour: self.colour,
             colormap: self.colormap,
@@ -594,6 +727,11 @@ impl App {
             axis_labels: self.axis_labels,
             moving: self.moving.is_some(),
             raw_history: self.raw_history_s > 0.0,
+            renderer: self
+                .gpu
+                .as_ref()
+                .and_then(|g| g.traces.as_ref())
+                .filter(|_| self.gpu_traces),
         };
         let mut actions = Vec::new();
         for &(id, rect) in &rects {
@@ -691,6 +829,12 @@ impl App {
                     slot.set_hidden(ch, true);
                 }
             }
+            Action::ToggleCar(ch) => {
+                let mains = f64::from(self.mains_hz);
+                if let Some(slot) = stream.and_then(|s| self.slot_mut(s)) {
+                    slot.toggle_car_exclusion(ch, mains);
+                }
+            }
             Action::ShowAll => {
                 if let Some(slot) = stream.and_then(|s| self.slot_mut(s)) {
                     slot.update_hidden(|_, _| false);
@@ -730,6 +874,15 @@ impl eframe::App for App {
                 name: info.name,
                 software,
                 high_perf: self.high_perf,
+                // `MSAA_SAMPLES`: egui's render pass, which the traces draw
+                // into, must have the same sample count as the pipeline.
+                traces: TraceRenderer::new(
+                    &rs.adapter,
+                    &rs.device,
+                    &rs.queue,
+                    rs.target_format,
+                    MSAA_SAMPLES,
+                ),
             });
         }
         self.poll_discovery();
@@ -740,11 +893,9 @@ impl eframe::App for App {
         }
         for slot in &mut self.slots {
             slot.poll_channels();
-            // Streams that connect while frozen freeze where they are.
-            if self.time.frozen && slot.frozen_end.is_none() && slot.sub.is_some() {
-                slot.frozen_end = Some(slot.written());
-            }
+            slot.apply_filters();
         }
+        self.update_end_time();
         self.shortcuts(&ctx);
 
         let dark = ctx.theme() == egui::Theme::Dark;
@@ -771,10 +922,16 @@ impl eframe::App for App {
         egui::Panel::bottom("status")
             .frame(bar(4))
             .show(ui, |ui| self.status_bar(ui));
+        // Time spent in the tiles, for the status bar's "UI … (tiles …)".
+        let mut tiles_time = Duration::ZERO;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(CANVAS.get(dark)).inner_margin(GAP))
             .show(ui, |ui| match self.tab {
-                Tab::Viz => self.canvas(ui),
+                Tab::Viz => {
+                    let t = Instant::now();
+                    self.canvas(ui);
+                    tiles_time = t.elapsed();
+                }
                 Tab::Playback => chrome::playback_tab(ui),
             });
         if self.tab == Tab::Viz {
@@ -782,16 +939,19 @@ impl eframe::App for App {
             self.add_tile_dialog(&ctx);
         }
 
-        // Redraw policy: live data → next frame after 1/fps_cap; otherwise
-        // once per second for the status bar, or on input. Minimized:
-        // nothing at all.
+        // Redraw policy: live data → next frame 1/fps_cap after *this
+        // frame's start* (a deadline: measuring from now would add this
+        // frame's own work to every period, ≈ 54 instead of 60 fps);
+        // otherwise once per second for the status bar, or on input.
+        // Minimized: nothing at all.
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if !minimized {
             let live = self.tab == Tab::Viz
                 && !self.time.frozen
                 && self.slots.iter().any(|s| s.sub.is_some());
             let mut after = if live {
-                Duration::from_secs_f64(1.0 / self.fps_cap)
+                (started + Duration::from_secs_f64(1.0 / self.fps_cap))
+                    .saturating_duration_since(Instant::now())
             } else {
                 Duration::from_secs(1)
             };
@@ -811,7 +971,7 @@ impl eframe::App for App {
                 )
             })
             .sum();
-        self.meter.frame(started.elapsed(), values);
+        self.meter.frame(started.elapsed(), tiles_time, values);
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
@@ -865,9 +1025,12 @@ struct Meter {
     since: Instant,
     frames: u32,
     busy: Duration,
+    /// Part of `busy` spent drawing the tiles.
+    tiles: Duration,
     values_then: u64,
     fps: f64,
     ui_ms: f64,
+    tiles_ms: f64,
     values_per_s: f64,
 }
 
@@ -877,24 +1040,29 @@ impl Meter {
             since: Instant::now(),
             frames: 0,
             busy: Duration::ZERO,
+            tiles: Duration::ZERO,
             values_then: 0,
             fps: 0.0,
             ui_ms: 0.0,
+            tiles_ms: 0.0,
             values_per_s: 0.0,
         }
     }
 
-    fn frame(&mut self, ui_time: Duration, values: u64) {
+    fn frame(&mut self, ui_time: Duration, tiles_time: Duration, values: u64) {
         self.frames += 1;
         self.busy += ui_time;
+        self.tiles += tiles_time;
         let dt = self.since.elapsed().as_secs_f64();
         if dt >= 1.0 {
             self.fps = f64::from(self.frames) / dt;
             self.ui_ms = self.busy.as_secs_f64() * 1e3 / f64::from(self.frames);
+            self.tiles_ms = self.tiles.as_secs_f64() * 1e3 / f64::from(self.frames);
             self.values_per_s = values.saturating_sub(self.values_then) as f64 / dt;
             self.values_then = values;
             self.frames = 0;
             self.busy = Duration::ZERO;
+            self.tiles = Duration::ZERO;
             self.since = Instant::now();
         }
     }

@@ -3,14 +3,29 @@
 //! Signal processing that runs inside the ingest pass (filters, CAR) or on the
 //! spectral thread (PSD, STFT).
 //!
-//! Planned modules (milestones M9 and M10):
-//! - `biquad`: IIR biquad cascades for high-pass and band-pass, processing all
-//!   channels of an interleaved sample together (SIMD friendly).
-//! - `notch`: mains notch including harmonics. A comb filter when `fs / f0` is
-//!   an integer, otherwise a biquad cascade up to a harmonic limit. Mains
-//!   frequency is 50 or 60 Hz, chosen by the user.
-//! - `car`: common average reference with a channel include mask.
-//! - `spectral`: incremental Welch PSD and STFT on downsampled data (≤ ~200 Hz).
+//! - [`biquad`]: second-order IIR sections (Butterworth high-/low-pass,
+//!   notch), processing all channels of an interleaved sample together
+//!   (SIMD friendly).
+//! - [`comb`]: the mains notch with all harmonics in one filter, used when
+//!   `fs / f0` is an integer. It keeps DC.
+//! - [`chain`]: a stream's filters: CAR → high-pass → low-pass → notch, on
+//!   interleaved chunks, in place. [`FilterSpec`] is the setting,
+//!   [`Chain`] the running filter.
+//!
+//! Planned (M10): `spectral`: incremental Welch PSD and STFT on downsampled
+//! data (≤ ~200 Hz).
 //!
 //! **Dependency rule:** pure Rust, works on plain `&[f32]` / `&mut [f32]` slices.
 //! It knows nothing about LSL, files or the GUI.
+
+pub mod biquad;
+pub mod chain;
+pub mod comb;
+
+pub use chain::{Chain, FilterSpec, Notch, NotchPlan, SpecError};
+
+// Tests of this crate run with a counting allocator so they can check that
+// hot paths don't allocate (see `lslviz-testutil`).
+#[cfg(test)]
+#[global_allocator]
+static ALLOC: lslviz_testutil::CountingAlloc = lslviz_testutil::CountingAlloc;

@@ -20,8 +20,22 @@
 //! second plane costs memory, not CPU. On machines short of memory the raw
 //! plane can be switched off (`raw history = 0`); then every reader gets the
 //! filtered plane.
+//!
+//! **Re-filtering (M9).** After a filter change, the filtered history is
+//! computed again from the raw plane: [`Planes::start_refilter`], then
+//! [`Planes::refilter_step`] between chunks until it reports that it has
+//! caught up. The filter runs forward (causal, as live), from the oldest raw
+//! sample to the newest, so the result is what live filtering would have
+//! produced had the new filter always been on. Meanwhile new chunks keep
+//! arriving and are filtered live by a second instance of the new filter,
+//! so the view keeps scrolling; the re-filter overwrites that part too as it
+//! passes, and once it reaches the newest sample its filter state *is* the
+//! live state: no seam anywhere.
 
 use crate::store::{Reader, Writer};
+
+/// Values re-filtered per [`Planes::refilter_step`]: ~0.5 ms of work.
+const SLICE_VALUES: usize = 1 << 16;
 
 /// Which plane of a stream's history to read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +63,13 @@ impl Plane {
 pub struct Planes {
     filtered: Writer,
     raw: Option<Writer>,
+    /// To read the raw plane back while re-filtering.
+    raw_reader: Option<Reader>,
+    /// Next sample of a running re-filter.
+    refilter: Option<u64>,
+    /// Interleaved slice being re-filtered, and one channel of it.
+    slice: Vec<f32>,
+    one_channel: Vec<f32>,
 }
 
 impl Planes {
@@ -62,11 +83,26 @@ impl Planes {
     /// If `channels` or `history` is zero, or the sizes overflow `usize`
     /// (as [`Writer::new`]).
     pub fn new(channels: usize, history: usize, raw_history: usize) -> Planes {
+        // `bool::then` runs the closure only if the condition holds:
+        // `Some(Writer::new(..))` or `None`, without an if/else.
+        let raw = (raw_history > 0).then(|| Writer::new(channels, raw_history));
+        let frames = (SLICE_VALUES / channels).max(16);
+        let has_raw = raw.is_some();
         Planes {
             filtered: Writer::new(channels, history),
-            // `bool::then` runs the closure only if the condition holds:
-            // `Some(Writer::new(..))` or `None`, without an if/else.
-            raw: (raw_history > 0).then(|| Writer::new(channels, raw_history)),
+            raw_reader: raw.as_ref().map(Writer::reader),
+            raw,
+            refilter: None,
+            slice: if has_raw {
+                vec![0.0; frames * channels]
+            } else {
+                Vec::new()
+            },
+            one_channel: if has_raw {
+                vec![0.0; frames]
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -98,6 +134,70 @@ impl Planes {
     /// Samples per channel written so far (the same in both planes).
     pub fn written(&self) -> u64 {
         self.filtered.written()
+    }
+
+    /// Whether this stream keeps raw data (and so can re-filter).
+    pub fn has_raw(&self) -> bool {
+        self.raw.is_some()
+    }
+
+    /// Starts re-filtering the history from the oldest raw sample (see the
+    /// module documentation); a running one starts over. Returns `false`
+    /// without a raw plane: then a filter change applies to new data only.
+    pub fn start_refilter(&mut self) -> bool {
+        let Some(raw) = &self.raw_reader else {
+            return false;
+        };
+        let from = raw.readable().start;
+        self.filtered.begin_rewrite(from);
+        self.refilter = Some(from);
+        true
+    }
+
+    /// Whether a re-filter is running.
+    pub fn refiltering(&self) -> bool {
+        self.refilter.is_some()
+    }
+
+    /// Re-filters the next slice of the history (≤ 64 Ki values) with
+    /// `filter`, which gets interleaved raw samples to filter in place, in
+    /// order, oldest first. Returns `true` once the re-filter has reached the
+    /// newest sample (or none is running): from then on, `filter`'s state
+    /// continues the live stream.
+    ///
+    /// `impl FnMut(&mut [f32])` means "any function or closure that may
+    /// change its own state" (Python: any callable), here a filter chain.
+    ///
+    /// **Hot path:** no allocation.
+    pub fn refilter_step(&mut self, mut filter: impl FnMut(&mut [f32])) -> bool {
+        let (Some(mut at), Some(raw)) = (self.refilter, &self.raw_reader) else {
+            self.refilter = None;
+            return true;
+        };
+        // Samples that have left the raw ring in the meantime are skipped
+        // (only possible right at the start, after the first live chunk).
+        at = at.max(raw.readable().start);
+        let written = self.filtered.written();
+        let c = self.filtered.channels();
+        let frames = ((written - at) as usize).min(self.one_channel.len());
+        if frames > 0 {
+            let slice = &mut self.slice[..frames * c];
+            for ch in 0..c {
+                let one = &mut self.one_channel[..frames];
+                // Only this thread writes, so the read can't be lapped.
+                let ok = raw.read(ch, at, one);
+                debug_assert!(ok, "raw samples {at}.. not readable");
+                for (dst, &x) in slice[ch..].iter_mut().step_by(c).zip(one.iter()) {
+                    *dst = x;
+                }
+            }
+            filter(slice);
+            self.filtered.rewrite_interleaved(at, slice);
+            at += frames as u64;
+        }
+        let done = at >= written;
+        self.refilter = (!done).then_some(at);
+        done
     }
 }
 
@@ -205,6 +305,95 @@ mod tests {
         let with = Planes::new(4, 22_000, 22_000).reader();
         let without = Planes::new(4, 22_000, 0).reader();
         assert_eq!(with.memory_bytes(), 2 * without.memory_bytes());
+    }
+
+    /// A causal filter with state: y = x + 0.5·y_prev, per channel.
+    struct Leaky([f32; 2]);
+    impl Leaky {
+        fn run(&mut self, data: &mut [f32]) {
+            for s in data.as_chunks_mut::<2>().0 {
+                for (x, y) in s.iter_mut().zip(&mut self.0) {
+                    *y = *x + 0.5 * *y;
+                    *x = *y;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refilter_equals_one_forward_pass_while_live_data_arrives() {
+        let mut p = Planes::new(2, 1_000, 800);
+        let r = p.reader();
+        let raw = chunk(0, 5_000);
+        for c in raw[..2 * 3_000].chunks(2 * 64) {
+            p.push(c, c); // unfiltered so far
+        }
+        assert!(p.start_refilter());
+        // As the ingest thread does: the new filter runs live on new
+        // chunks (a fresh instance) while the re-filter catches up.
+        let (mut live, mut rebuild) = (Leaky([0.0; 2]), Leaky([0.0; 2]));
+        let mut fed = 3_000;
+        let mut buf = Vec::new();
+        while p.refiltering() {
+            let c = &raw[2 * fed..2 * (fed + 50)];
+            buf.clear();
+            buf.extend_from_slice(c);
+            live.run(&mut buf);
+            p.push(c, &buf);
+            fed += 50;
+            if p.refilter_step(|d| rebuild.run(d)) {
+                live = Leaky(rebuild.0); // the re-filter's state goes live
+                // Older than the raw history (3 050 − 800): old filter kept.
+                let mut v = [0.0f32];
+                assert!(r.filtered().read(0, 2_249, &mut v));
+                assert_eq!(v[0], 2_249.0);
+            }
+        }
+        for c in raw[2 * fed..].chunks(2 * 64) {
+            buf.clear();
+            buf.extend_from_slice(c);
+            live.run(&mut buf);
+            p.push(c, &buf);
+        }
+        // Reference: one pass from where the re-filter started: the oldest
+        // raw sample once the first live chunk had arrived (3 050 − 800).
+        let first = 3_050 - 800;
+        let mut reference = raw[2 * first..].to_vec();
+        Leaky([0.0; 2]).run(&mut reference);
+        let readable = r.filtered().readable();
+        let mut out = vec![0.0f32; (readable.end - readable.start) as usize];
+        let skip = (readable.start as usize - first) * 2;
+        for ch in 0..2 {
+            assert!(r.filtered().read(ch, readable.start, &mut out));
+            let want: Vec<f32> = reference[skip..]
+                .iter()
+                .skip(ch)
+                .step_by(2)
+                .copied()
+                .collect();
+            assert_eq!(out, want, "channel {ch}");
+        }
+    }
+
+    #[test]
+    fn refilter_needs_a_raw_plane_and_does_not_allocate() {
+        let mut p = Planes::new(4, 1_000, 0);
+        assert!(!p.start_refilter());
+        assert!(p.refilter_step(|_| {}));
+
+        let mut p = Planes::new(100, 22_000, 22_000);
+        let data = vec![1.0f32; 100 * 220];
+        for _ in 0..200 {
+            p.push(&data, &data);
+        }
+        assert!(p.start_refilter());
+        let mut steps = 0;
+        assert_no_alloc(|| {
+            while !p.refilter_step(|d| d.iter_mut().for_each(|x| *x *= 2.0)) {
+                steps += 1;
+            }
+        });
+        assert!(steps > 10, "{steps} slices");
     }
 
     #[test]

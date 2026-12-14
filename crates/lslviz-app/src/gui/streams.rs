@@ -6,8 +6,21 @@
 
 use std::sync::atomic::Ordering;
 
+use lslviz_dsp::{Chain, FilterSpec, Notch};
+
 use crate::discovery::Found;
 use crate::ingest::{StreamMeta, Subscription};
+use crate::markers::MarkerSubscription;
+
+/// Whether `found` is the stream described by `known`: name + type, and the
+/// source id if the stream has one (UI.md §5.2), and the channel count.
+fn same_stream(known: &StreamMeta, found: &Found) -> bool {
+    let (a, b) = (known, &found.meta);
+    a.name == b.name
+        && a.stream_type == b.stream_type
+        && (a.source_id.is_empty() || a.source_id == b.source_id)
+        && a.channels == b.channels
+}
 
 /// Slots are referred to by a number that never changes.
 pub type StreamId = u32;
@@ -45,8 +58,15 @@ pub struct Slot {
     hidden: Vec<bool>,
     /// The channels shown, in order (derived from `hidden`).
     visible: Vec<usize>,
-    /// While frozen: the sample index the view ends at before panning.
-    pub frozen_end: Option<u64>,
+    /// The Filters panel's controls for this stream.
+    pub filter_ui: FilterUi,
+    /// Filters of this stream (kept while it is gone, applied again when
+    /// it reconnects).
+    pub filters: FilterSpec,
+    /// Why the filters can't be applied, if they can't.
+    pub filter_error: Option<String>,
+    /// Changed, not yet handed to the ingest thread (its queue was full).
+    pub filters_pending: bool,
 }
 
 impl Slot {
@@ -63,19 +83,77 @@ impl Slot {
             labels_from_metadata: false,
             hidden: vec![false; n],
             visible: Vec::new(),
-            frozen_end: None,
+            filter_ui: FilterUi::default(),
+            filters: FilterSpec::default(),
+            filter_error: None,
+            filters_pending: false,
         };
         slot.update_visible();
         slot
     }
 
+    /// Takes the Filters panel's controls as the new filters (`mains_hz`
+    /// for the notch). Checked here, so errors show at once; handed to the
+    /// ingest thread by [`Slot::apply_filters`].
+    pub fn commit_filters(&mut self, mains_hz: f64) {
+        let spec = self.filter_ui.spec(mains_hz);
+        // Building a chain is the check (UI thread, so allocating is fine).
+        self.filter_error = Chain::new(&spec, self.meta.rate, self.meta.channels)
+            .err()
+            .map(|e| e.to_string());
+        if self.filter_error.is_none() && spec != self.filters {
+            self.filters = spec;
+            self.filters_pending = true;
+        }
+    }
+
+    /// Hands changed filters to the ingest thread. Call every frame; does
+    /// nothing unless something changed. (Without a subscription, the
+    /// filters are passed when it starts.)
+    pub fn apply_filters(&mut self) {
+        if !self.filters_pending {
+            return;
+        }
+        let Some(sub) = &self.sub else {
+            self.filters_pending = false;
+            return;
+        };
+        match sub.set_filters(&self.filters) {
+            Ok(true) => self.filters_pending = false,
+            Ok(false) => {} // queue full: next frame
+            Err(e) => {
+                self.filters_pending = false;
+                self.filter_error = Some(e.to_string());
+            }
+        }
+    }
+
+    /// Excludes channel `ch` from CAR, or includes it again.
+    pub fn toggle_car_exclusion(&mut self, ch: usize, mains_hz: f64) {
+        let ex = &mut self.filter_ui.car_exclude;
+        // `binary_search` on the sorted list: `Ok(i)` if present at `i`,
+        // `Err(i)` where it would go.
+        match ex.binary_search(&ch) {
+            Ok(i) => {
+                ex.remove(i);
+            }
+            Err(i) => ex.insert(i, ch),
+        }
+        self.commit_filters(mains_hz);
+    }
+
+    /// A filter change is re-filtering the history right now.
+    pub fn refiltering(&self) -> bool {
+        self.filters_pending
+            || self
+                .sub
+                .as_ref()
+                .is_some_and(|s| s.stats.refiltering.load(Ordering::Relaxed))
+    }
+
     /// Whether `found` is this slot's stream.
     pub fn matches(&self, found: &Found) -> bool {
-        let (a, b) = (&self.meta, &found.meta);
-        a.name == b.name
-            && a.stream_type == b.stream_type
-            && (a.source_id.is_empty() || a.source_id == b.source_id)
-            && a.channels == b.channels
+        same_stream(&self.meta, found)
     }
 
     pub fn status(&self) -> Status {
@@ -84,11 +162,6 @@ impl Slot {
             Some(s) if s.stats.lost.load(Ordering::Relaxed) => Status::Lost,
             Some(_) => Status::Live,
         }
-    }
-
-    /// Samples written so far (0 without a subscription).
-    pub fn written(&self) -> u64 {
-        self.sub.as_ref().map_or(0, |s| s.store.written())
     }
 
     /// Takes the channel metadata once the ingest thread has published it.
@@ -184,6 +257,80 @@ fn prefix(label: &str) -> &str {
         .find(|c: char| !c.is_alphabetic())
         .unwrap_or(label.len());
     &label[..end]
+}
+
+/// The Filters panel's controls for one stream. The frequencies are kept
+/// while a filter is switched off, so switching it on again restores them.
+#[derive(Clone, Debug)]
+pub struct FilterUi {
+    pub car: bool,
+    pub high_pass: bool,
+    pub high_pass_hz: f64,
+    pub low_pass: bool,
+    pub low_pass_hz: f64,
+    pub notch: bool,
+    /// Channels left out of the common average, sorted.
+    pub car_exclude: Vec<usize>,
+}
+
+impl Default for FilterUi {
+    fn default() -> Self {
+        FilterUi {
+            car: false,
+            high_pass: false,
+            high_pass_hz: 1.0,
+            low_pass: false,
+            low_pass_hz: 100.0,
+            notch: false,
+            car_exclude: Vec::new(),
+        }
+    }
+}
+
+impl FilterUi {
+    pub fn spec(&self, mains_hz: f64) -> FilterSpec {
+        FilterSpec {
+            car: self.car,
+            car_exclude: self.car_exclude.clone(),
+            high_pass_hz: self.high_pass.then_some(self.high_pass_hz),
+            low_pass_hz: self.low_pass.then_some(self.low_pass_hz),
+            notch: self.notch.then(|| Notch::new(mains_hz)),
+        }
+    }
+}
+
+/// A marker stream. Subscribed as soon as discovery finds it (markers cost
+/// almost nothing) and shown in every time-series tile (decision U4), unless
+/// switched off here or in the Display panel.
+pub struct MarkerSlot {
+    pub meta: StreamMeta,
+    pub sub: Option<MarkerSubscription>,
+    pub error: Option<String>,
+    /// Drawn in the tiles.
+    pub shown: bool,
+}
+
+impl MarkerSlot {
+    pub fn new(meta: StreamMeta) -> MarkerSlot {
+        MarkerSlot {
+            meta,
+            sub: None,
+            error: None,
+            shown: true,
+        }
+    }
+
+    pub fn matches(&self, found: &Found) -> bool {
+        same_stream(&self.meta, found)
+    }
+
+    pub fn status(&self) -> Status {
+        match &self.sub {
+            None => Status::Waiting,
+            Some(s) if s.lost.load(Ordering::Relaxed) => Status::Lost,
+            Some(_) => Status::Live,
+        }
+    }
 }
 
 #[cfg(test)]

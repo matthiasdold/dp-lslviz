@@ -83,8 +83,12 @@ Rules:
   - The raw history is a per-machine setting (`--raw-history`, default = the filtered
     history; 0 = no raw plane, so readers get the filtered one).
   - Filter and CAR changes **re-filter the history from the raw plane** (M9). The ingest
-    thread stays the only writer of both planes: it advances a rebuild cursor by at most
-    ~2 ms per chunk. Without a raw plane, changes apply to new data only.
+    thread stays the only writer of both planes: it advances a rebuild cursor with at
+    most a 25 % duty cycle (≤ 10 ms per chunk) while live data keeps flowing through a
+    second instance of the new filter; once the cursor catches up, its filter state
+    goes live (no seam). Without a raw plane, changes apply to new data only.
+  - Filters are causal (forward only, as live), also when re-filtering: never a
+    backward pass (`filtfilt`).
   - Never add a third full-rate copy for plotting: the pyramid and the per-tile column
     cache do that job.
 - The UI thread never blocks: no I/O, no liblsl calls, no waiting on other threads.
@@ -200,10 +204,11 @@ Update this section whenever a crate is added.
 
 | Crate | Kind | Role | May depend on |
 |---|---|---|---|
-| `crates/lslviz-core` | lib | ring, pyramid, raw/filtered planes, column query, time mapping | nothing (pure Rust) |
+| `crates/lslviz-core` | lib | ring, pyramid, raw/filtered planes (+ in-place re-filter), column query, time mapping, marker log | nothing (pure Rust) |
 | `crates/lslviz-dsp` | lib | biquads, comb notch, CAR, PSD/STFT on `f32` slices | nothing (pure Rust) |
 | `crates/lslviz-xdf` | lib | XDF parsing, chunk index, clock sync | no liblsl, no GUI |
 | `crates/lslviz-lsl` | lib | the only liblsl user (FFI, `unsafe` allowed) | `log` |
+| `crates/lslviz-render` | lib | per-tile column cache; wgpu trace renderer (column ring texture, one draw call per tile) | `lslviz-core`, `wgpu`, `bytemuck` (no egui) |
 | `crates/lslviz-app` | bin `dp-lslviz` | eframe app: wires threads and crates together | all libs |
 | `crates/lslviz-log` | lib (binaries only) | logging backend: Python levels, stderr, Python TCP log protocol, `LogArgs` | `log`, `clap` |
 | `crates/lslviz-testutil` | lib, **dev-only** | counting allocator for no-allocation tests (`unsafe` allowed) | nothing |
@@ -213,8 +218,8 @@ Update this section whenever a crate is added.
 | `tools/log_receiver.py` | script | prints TCP log records (Python stdlib only) | — |
 | `tools/fetch-liblsl` | bin (`cargo fetch-liblsl`) | downloads the pinned official liblsl, verifies SHA-256, copies it to `target/{debug,release}` | nothing (uses system `curl`/`tar`) |
 
-Planned, added when their milestone starts: `lslviz-render` (wgpu, M6) and
-`lslviz-replay` (XDF → LSL outlets, M8) plus `tools/xdf-replay`.
+Planned, added when their milestone starts: `lslviz-replay` (XDF → LSL outlets, M8)
+plus `tools/xdf-replay`.
 
 - Library crates hold the logic and the tests. Binaries stay thin.
 - Declare every dependency once in `[workspace.dependencies]`; members use

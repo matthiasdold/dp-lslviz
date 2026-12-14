@@ -1,9 +1,11 @@
 //! A time-series tile: one stream, stacked channel lanes (UI.md §3.1, §3.4).
 //!
-//! Still drawn with egui's painter as one mesh of thin rectangles, one
-//! min/max span per lane and pixel column; the wgpu renderer of M6 replaces
-//! that. Everything else (lanes, scrolling, gain, colours, hover, linked
-//! selection, freeze and pan, scroll and sweep) is the final behaviour.
+//! Traces come from the tile's column cache (`lslviz_render::ColumnCache`),
+//! which computes only new columns each frame. They are drawn by the GPU
+//! trace renderer (M6) through an egui paint callback: the GPU keeps its own
+//! copy of the columns and gets only the new ones. Without it (no suitable
+//! GPU, or switched off in the Display panel) the tile builds an egui mesh of
+//! thin rectangles every frame, as before M6.
 //!
 //! The tile never changes app-wide state itself. It returns [`Action`]s and
 //! the app applies them after drawing, so a tile only needs to *read* its
@@ -11,23 +13,32 @@
 //! simple: the tile is borrowed mutably, the slot only for reading.)
 
 use eframe::egui::{
-    self, Align, Align2, CursorIcon, FontId, Layout, Mesh, Pos2, Rect, RichText, Sense, Shape,
-    Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
+    self, Align, Align2, Color32, CursorIcon, FontId, Layout, Mesh, Pos2, Rect, RichText, Sense,
+    Shape, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
+use eframe::egui_wgpu;
+use std::time::{Duration, Instant};
 
-use lslviz_core::Plane;
+use lslviz_core::{MarkerLog, Plane};
+use lslviz_render::{
+    ColumnCache, Lane, LiveWindow, TileDraw, TileTraces, TraceRenderer, View, plot_size_px,
+    sweep_shift,
+};
 
 use super::colour::{Colormap, ColourMode, channel_colour};
 use super::layout::TileId;
 use super::streams::{Slot, Status, StreamId};
 use super::theme::{ACCENT, BORDER, GRID, HIGHLIGHT, SURFACE, WARN};
 use super::{TimeAxis, dropdown};
-use crate::view::{LiveWindow, Traces};
 
 pub const HEADER_H: f32 = 30.0;
 /// Below this lane height, only every n-th label is drawn (UI.md §3.1).
 const LABEL_MIN_PX: f32 = 12.0;
 const STACK_PX: std::ops::RangeInclusive<f32> = 2.0..=120.0;
+/// How often auto-gain and centring re-read the columns (they read every
+/// column of every visible lane, ≈ 0.6 ms at the main stress load). The
+/// shown values ease towards the result every frame, so nothing jumps.
+const STATS_EVERY: Duration = Duration::from_millis(250);
 
 /// How lanes fill the tile.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,8 +60,19 @@ pub enum Gain {
     Fixed,
 }
 
+/// A marker stream as the tiles draw it.
+pub struct MarkerView<'a> {
+    pub log: &'a MarkerLog,
+    pub name: &'a str,
+    pub colour: Color32,
+    /// Label row at the top of the plot (one per shown marker stream).
+    pub row: usize,
+}
+
 /// Settings shared by all tiles for one frame.
 pub struct DrawCtx<'a> {
+    /// Shown marker streams (U4: every tile shows all of them).
+    pub markers: &'a [MarkerView<'a>],
     pub time: &'a TimeAxis,
     pub colour: ColourMode,
     pub colormap: Colormap,
@@ -63,6 +85,8 @@ pub struct DrawCtx<'a> {
     pub moving: bool,
     /// Streams keep a raw plane (`--raw-history` > 0), so tiles may show it.
     pub raw_history: bool,
+    /// The GPU trace renderer; `None`: draw egui meshes.
+    pub renderer: Option<&'a TraceRenderer>,
 }
 
 /// What the user asked for in a tile this frame.
@@ -76,6 +100,8 @@ pub enum Action {
     /// Toggle the linked channel selection.
     Select(usize),
     Hide(usize),
+    /// Exclude the channel from CAR, or include it again.
+    ToggleCar(usize),
     ShowAll,
     /// Open the Streams panel on this tile's stream.
     OpenChannels,
@@ -101,13 +127,31 @@ pub struct TimeSeriesTile {
     /// The pointer is over the body (for `+` / `-`).
     pub hovered: bool,
     // Per-frame state, kept so drawing doesn't allocate.
+    /// Shown scales (eased) and their targets (from the statistics).
     tile_scale: f32,
+    tile_target: f32,
     channel_scale: Vec<f32>,
+    channel_target: Vec<f32>,
+    /// Per channel: the value drawn on the lane's middle line (eased) and
+    /// its target. NaN until first computed.
+    center: Vec<f32>,
+    center_target: Vec<f32>,
+    /// When the statistics were last computed.
+    stats_at: Option<Instant>,
     scroll_px: f32,
     last_lane_h: f32,
     menu_channel: Option<usize>,
-    traces: Traces,
+    /// Min/max columns of the window, all channels; kept between frames.
+    cache: ColumnCache,
+    /// The GPU copy of `cache` (while the GPU renderer is in use).
+    gpu: Option<TileTraces>,
+    /// This frame's lanes as the renderer gets them (kept to avoid
+    /// allocating).
+    lane_buf: Vec<Lane>,
     lanes: Vec<usize>,
+    /// Sweep mode: the shift used last frame, with the column count and
+    /// samples per column it was for (see `sweep_shift`).
+    sweep: Option<(usize, usize, f64)>,
 }
 
 impl TimeSeriesTile {
@@ -123,12 +167,20 @@ impl TimeSeriesTile {
             settings_open: false,
             hovered: false,
             tile_scale: f32::NAN,
+            tile_target: f32::NAN,
             channel_scale: Vec::new(),
+            channel_target: Vec::new(),
+            center: Vec::new(),
+            center_target: Vec::new(),
+            stats_at: None,
             scroll_px: 0.0,
             last_lane_h: 20.0,
             menu_channel: None,
-            traces: Traces::default(),
+            cache: ColumnCache::default(),
+            gpu: None,
+            lane_buf: Vec::new(),
             lanes: Vec::new(),
+            sweep: None,
         }
     }
 
@@ -268,6 +320,14 @@ impl TimeSeriesTile {
         if self.input == Plane::Raw && cx.raw_history {
             hui.colored_label(ACCENT.get(cx.dark), "raw")
                 .on_hover_text("This tile shows unfiltered data (tile settings ≡ → Input)");
+        } else if !slot.filters.is_identity() {
+            // What the shown data went through (the Filters panel's setting).
+            hui.label(RichText::new(slot.filters.to_string()).monospace().weak())
+                .on_hover_text("Filters of this stream (Filters panel)");
+        }
+        if slot.refiltering() {
+            hui.colored_label(WARN.get(cx.dark), "re-filtering…")
+                .on_hover_text("A filter change is being applied to the history");
         }
         if cx.time.frozen {
             hui.colored_label(WARN.get(cx.dark), "‖ frozen");
@@ -421,25 +481,30 @@ impl TimeSeriesTile {
         let t = cx.time;
         let cols = ((plot.width() * ppp).floor() as usize)
             .min((t.window_s * rate).floor() as usize)
+            .min(cx.renderer.map_or(usize::MAX, TraceRenderer::max_columns))
             .max(2);
         let col_w = plot.width() / cols as f32;
         // The plane this tile shows. Sample indices are the same in both
-        // planes, so `frozen_end` and the window apply unchanged.
+        // planes, so the window applies to either.
         let store = sub.store.plane(self.input);
-        let end = if t.frozen {
-            // Frozen: stand still, panned back by `pan_s`. Once the frozen
-            // span starts to drop out of the history, follow the oldest
-            // data instead of showing an emptying tile.
-            let e = slot.frozen_end.unwrap_or_else(|| store.written());
-            let oldest_full = store.readable().start + (t.window_s * rate) as u64;
-            e.saturating_sub((t.pan_s * rate).round() as u64)
-                .max(oldest_full)
-                .min(store.written())
-        } else {
-            store.written()
-        };
+        let written = store.written();
+        let window_n = (t.window_s * rate) as u64;
+        // The shared end time as a sample index of this stream (U3). A
+        // stream that lags behind (bigger chunks, more latency) shows its
+        // not-yet-arrived part as an empty strip at the right edge.
+        let mut end = t
+            .end_t
+            .and_then(|te| sub.time.index_at(te))
+            .map_or(written, |i| i.max(0.0).floor() as u64)
+            .min(written + window_n);
+        if t.frozen {
+            // Once the frozen span starts to drop out of the history,
+            // follow the oldest data instead of showing an emptying tile.
+            end = end.max(store.readable().start + window_n).min(written);
+        }
         let win = LiveWindow::new(end, rate, t.window_s, cols);
-        self.traces.compute(store, &self.lanes, &win);
+        // Only the columns that are new since the last frame are queried.
+        self.cache.update(store, &win);
         self.update_scales();
 
         // Interaction.
@@ -539,14 +604,13 @@ impl TimeSeriesTile {
             .filter(|(s, _)| *s == slot.id)
             .and_then(|(_, ch)| self.lanes.iter().position(|&c| c == ch));
         let mode = self.colour.unwrap_or(cx.colour);
-        let thin = cx.line_px / ppp;
         let gap = if t.sweep { (cols / 100).max(2) } else { 0 };
-        let mut mesh = Mesh::default();
-        mesh.reserve_vertices(4 * cols * self.lanes.len());
-        mesh.reserve_triangles(2 * cols * self.lanes.len());
         let order = (0..self.lanes.len())
             .filter(|&i| Some(i) != selected)
             .chain(selected);
+        // Each lane as the renderer gets it, in physical pixels relative to
+        // the plot's top-left corner.
+        self.lane_buf.clear();
         for i in order {
             let ch = self.lanes[i];
             let is_sel = Some(i) == selected;
@@ -562,41 +626,122 @@ impl TimeSeriesTile {
                     cx.dark,
                 )
             };
-            let thick = if is_sel { thin.max(2.0 / ppp) } else { thin };
-            let base = lane_top(first + i) + lane_h / 2.0;
-            let ppu = lane_h / self.scale_of(ch);
-            let center = self.traces.center(i);
-            for (k, s) in self.traces.channel(i).iter().enumerate() {
-                if s[0].is_nan() || k < gap {
-                    continue;
-                }
-                let slot_k = if t.sweep {
-                    ((win.first + k as u64) % cols as u64) as usize
+            let lane = Lane {
+                row: ch as u32,
+                y_mid: (lane_top(first + i) + lane_h / 2.0 - plot.top()) * ppp,
+                ppu: lane_h * ppp / self.scale_of(ch),
+                center: self.center[ch],
+                thick: if is_sel {
+                    cx.line_px.max(2.0)
                 } else {
-                    k
-                };
-                let x = plot.left() + slot_k as f32 * col_w;
-                let top = (base - (s[1] - center) * ppu).clamp(plot.top(), plot.bottom());
-                let bottom = (base - (s[0] - center) * ppu)
-                    .clamp(plot.top(), plot.bottom())
-                    .max(top + thick);
-                mesh.add_colored_rect(
-                    Rect::from_min_max(
-                        Pos2::new(x, top),
-                        Pos2::new(x + col_w.max(1.0 / ppp), bottom),
-                    ),
-                    colour,
-                );
+                    cx.line_px
+                },
+                colour: colour.to_array(),
+            };
+            self.lane_buf.push(lane);
+        }
+        // Sweep mode: align this tile's sweep line in time with the others,
+        // from the stream's time at sample 0 (constant but for jitter).
+        let n_ref = (win.first as f64 * win.spc).round() as u64;
+        let shift = match sub.time.time_at(n_ref) {
+            Some(t_ref) if t.sweep => {
+                let col_s = win.spc / rate;
+                let offset = (t_ref - n_ref as f64 / rate) / col_s;
+                let prev = self
+                    .sweep
+                    .filter(|&(_, count, spc)| count == cols && spc == win.spc)
+                    .map(|(s, _, _)| s);
+                let s = sweep_shift(offset, cols, prev);
+                self.sweep = Some((s, cols, win.spc));
+                s
+            }
+            _ => 0,
+        };
+        let view = View {
+            size_px: plot_size_px([plot.min.x, plot.min.y], [plot.max.x, plot.max.y], ppp),
+            sweep: t.sweep,
+            gap,
+            lines: win.lines(),
+            shift,
+        };
+        match cx.renderer {
+            Some(r) if self.cache.channels() <= r.max_channels() => {
+                // `get_or_insert_with`: create the GPU side on first use.
+                let gpu = self.gpu.get_or_insert_with(|| TileTraces::new(r));
+                gpu.sync(r, &self.cache);
+                gpu.set_view(r, &self.cache, &view, &self.lane_buf);
+                if let Some(draw) = gpu.draw_call(r) {
+                    traces_painter.add(egui_wgpu::Callback::new_paint_callback(
+                        plot,
+                        TraceCallback(draw),
+                    ));
+                }
+            }
+            _ => {
+                // Dropping the GPU side means a full upload if it comes back.
+                self.gpu = None;
+                traces_painter.add(self.mesh(&plot, ppp, col_w, &win, &view));
             }
         }
-        traces_painter.add(Shape::mesh(mesh));
         if t.sweep {
-            let newest = ((win.first + cols as u64 - 1) % cols as u64) as f32 + 1.0;
+            let newest = ((win.first + cols as u64 - 1 + shift as u64) % cols as u64) as f32 + 1.0;
             traces_painter.vline(
                 plot.left() + newest * col_w,
                 plot.y_range(),
                 Stroke::new(1.0, ACCENT.get(cx.dark)),
             );
+        }
+
+        // Markers (M7): a line per event through all lanes, the labels in one
+        // row per marker stream at the top. Positions come from time, so
+        // markers line up across tiles and with the traces.
+        let mut near_markers = Vec::new();
+        let right_n = ((win.first + cols as u64) as f64 * win.spc) as u64;
+        if !cx.markers.is_empty()
+            && let Some(right_t) = sub.time.time_at(right_n)
+        {
+            let seconds = win.seconds(rate);
+            // Sweep mode: nothing in the gap in front of the sweep line.
+            let hidden_s = gap as f64 * seconds / cols as f64;
+            let x_of = |tm: f64| {
+                let frac = if t.sweep {
+                    (tm / seconds).rem_euclid(1.0)
+                } else {
+                    1.0 - (right_t - tm) / seconds
+                };
+                plot.left() + frac as f32 * plot.width()
+            };
+            let font = FontId::monospace(10.5);
+            let backdrop = SURFACE.get(cx.dark).gamma_multiply(0.85);
+            for m in cx.markers {
+                let y = plot.top() + 2.0 + m.row as f32 * 14.0;
+                let mut taken: Vec<Rect> = Vec::new();
+                m.log
+                    .for_each_in(right_t - seconds + hidden_s..right_t, |tm, label| {
+                        let x = x_of(tm);
+                        traces_painter.vline(x, plot.y_range(), Stroke::new(1.0, m.colour));
+                        if hover.is_some_and(|p| plot.contains(p) && (p.x - x).abs() <= 4.0) {
+                            near_markers.push(format!(
+                                "{}: {label}   −{:.3} s",
+                                m.name,
+                                right_t - tm
+                            ));
+                        }
+                        // A label that would overlap one already drawn in its
+                        // row is left out (newest first); the line stays.
+                        let galley = traces_painter.layout_no_wrap(
+                            label.to_string(),
+                            font.clone(),
+                            m.colour,
+                        );
+                        let rect = Rect::from_min_size(pos2(x + 3.0, y), galley.size()).expand(1.0);
+                        if taken.iter().all(|r| !r.expand(2.0).intersects(rect)) {
+                            traces_painter.rect_filled(rect, 2.0, backdrop);
+                            traces_painter.galley(rect.min + vec2(1.0, 1.0), galley, m.colour);
+                            taken.push(rect);
+                        }
+                    });
+            }
         }
 
         // Labels: every n-th when lanes are thin.
@@ -663,23 +808,24 @@ impl TimeSeriesTile {
             let ch = visible[lane];
             let slot_k = (((p.x - plot.left()) / col_w).floor() as usize).min(cols - 1);
             let k = if t.sweep {
-                (slot_k + cols - (win.first % cols as u64) as usize) % cols
+                (slot_k + cols - ((win.first + shift as u64) % cols as u64) as usize) % cols
             } else {
                 slot_k
             };
             let ago = (cols - k) as f64 * win.spc / rate + if t.frozen { t.pan_s } else { 0.0 };
-            let value = lane
-                .checked_sub(first)
-                .filter(|&i| i < self.lanes.len())
-                .map(|i| self.traces.channel(i)[k])
-                .filter(|s| !s[0].is_nan());
+            let value = Some(self.cache.span(ch, k)).filter(|s| !s[0].is_nan());
             let label = slot.labels[ch].clone();
-            let text = match value {
+            let mut text = match value {
+                Some([lo, hi]) if lo == hi => format!("{label}   −{ago:.3} s\n{}", fmt_sig(lo)),
                 Some([lo, hi]) => {
                     format!("{label}   −{ago:.3} s\n{} … {}", fmt_sig(lo), fmt_sig(hi))
                 }
                 None => format!("{label}   −{ago:.3} s\nno data"),
             };
+            for m in &near_markers {
+                text.push('\n');
+                text.push_str(m);
+            }
             response.clone().on_hover_ui_at_pointer(|ui| {
                 ui.label(RichText::new(text).monospace());
             });
@@ -705,8 +851,19 @@ impl TimeSeriesTile {
                 if ui.button(format!("Hide {label}")).clicked() {
                     actions.push(Action::Hide(ch));
                 }
-                ui.add_enabled(false, egui::Button::new("Exclude from CAR"))
-                    .on_disabled_hover_text("Filters and CAR arrive in milestone M9");
+                let excluded = slot.filter_ui.car_exclude.contains(&ch);
+                let text = if excluded {
+                    "Include in CAR"
+                } else {
+                    "Exclude from CAR"
+                };
+                if ui
+                    .button(text)
+                    .on_hover_text("A bad channel spoils the common average of all others")
+                    .clicked()
+                {
+                    actions.push(Action::ToggleCar(ch));
+                }
                 ui.separator();
                 if ui.button("Show / hide channels…").clicked() {
                     actions.push(Action::OpenChannels);
@@ -715,25 +872,139 @@ impl TimeSeriesTile {
         }
     }
 
-    /// Eases automatic scales towards their targets so traces don't jump
-    /// every frame.
-    fn update_scales(&mut self) {
-        if self.gain == Gain::Fixed {
-            return;
+    /// The traces as one egui mesh of thin rectangles (line mode: line
+    /// segments): the CPU fallback, and the renderer before M6. Rebuilt every
+    /// frame, so it costs far more than the GPU path; same picture.
+    fn mesh(&self, plot: &Rect, ppp: f32, col_w: f32, win: &LiveWindow, view: &View) -> Shape {
+        let cols = win.count;
+        if view.lines {
+            return self.polylines(plot, ppp, col_w, win, view);
         }
-        if let Some(r) = self.traces.typical_range() {
-            ease(&mut self.tile_scale, r * 1.5);
-        }
-        if self.gain == Gain::AutoChannel {
-            let n = self.lanes.iter().max().map_or(0, |&m| m + 1);
-            if self.channel_scale.len() < n {
-                self.channel_scale.resize(n, f32::NAN);
+        let mut mesh = Mesh::default();
+        mesh.reserve_vertices(4 * cols * self.lane_buf.len());
+        mesh.reserve_triangles(2 * cols * self.lane_buf.len());
+        for lane in &self.lane_buf {
+            let ch = lane.row as usize;
+            let [r, g, b, a] = lane.colour;
+            let colour = Color32::from_rgba_premultiplied(r, g, b, a);
+            // Back from physical pixels to egui points.
+            let base = plot.top() + lane.y_mid / ppp;
+            let ppu = lane.ppu / ppp;
+            let thick = lane.thick / ppp;
+            for k in view.gap..cols {
+                let s = self.cache.span(ch, k);
+                if s[0].is_nan() {
+                    continue;
+                }
+                let slot_k = if view.sweep {
+                    ((win.first + k as u64 + view.shift as u64) % cols as u64) as usize
+                } else {
+                    k
+                };
+                let x = plot.left() + slot_k as f32 * col_w;
+                let top = (base - (s[1] - lane.center) * ppu).clamp(plot.top(), plot.bottom());
+                let bottom = (base - (s[0] - lane.center) * ppu)
+                    .clamp(plot.top(), plot.bottom())
+                    .max(top + thick);
+                mesh.add_colored_rect(
+                    Rect::from_min_max(
+                        Pos2::new(x, top),
+                        Pos2::new(x + col_w.max(1.0 / ppp), bottom),
+                    ),
+                    colour,
+                );
             }
-            for (i, &ch) in self.lanes.iter().enumerate() {
-                if let Some(r) = self.traces.range(i) {
-                    ease(&mut self.channel_scale[ch], r * 1.5);
+        }
+        Shape::mesh(mesh)
+    }
+
+    /// Line mode for the CPU fallback: one polyline per lane and run of
+    /// samples (broken at gaps, and in sweep mode at the sweep line).
+    fn polylines(&self, plot: &Rect, ppp: f32, col_w: f32, win: &LiveWindow, view: &View) -> Shape {
+        let cols = win.count;
+        let mut shapes = Vec::new();
+        let mut points = Vec::new();
+        for lane in &self.lane_buf {
+            let [r, g, b, a] = lane.colour;
+            let stroke = Stroke::new(
+                lane.thick / ppp,
+                Color32::from_rgba_premultiplied(r, g, b, a),
+            );
+            let base = plot.top() + lane.y_mid / ppp;
+            let ppu = lane.ppu / ppp;
+            let mut flush = |points: &mut Vec<Pos2>| {
+                if points.len() >= 2 {
+                    shapes.push(Shape::line(std::mem::take(points), stroke));
+                }
+                points.clear();
+            };
+            for k in view.gap..cols {
+                let s = self.cache.span(lane.row as usize, k);
+                let slot_k = if view.sweep {
+                    ((win.first + k as u64 + view.shift as u64) % cols as u64) as usize
+                } else {
+                    k
+                };
+                // Sweep mode wraps at the right edge: start a new line.
+                if s[0].is_nan() || (view.sweep && slot_k == 0) {
+                    flush(&mut points);
+                }
+                if !s[0].is_nan() {
+                    let x = plot.left() + (slot_k as f32 + 0.5) * col_w;
+                    points.push(pos2(x, base - (s[0] - lane.center) * ppu));
                 }
             }
+            flush(&mut points);
+        }
+        Shape::Vec(shapes)
+    }
+
+    /// Auto-gain and centring: new targets from the column cache every
+    /// [`STATS_EVERY`], eased towards every frame so traces don't jump.
+    fn update_scales(&mut self) {
+        let n = self.cache.channels();
+        for v in [
+            &mut self.channel_scale,
+            &mut self.channel_target,
+            &mut self.center,
+            &mut self.center_target,
+        ] {
+            if v.len() != n {
+                v.clear();
+                v.resize(n, f32::NAN);
+            }
+        }
+        let now = Instant::now();
+        if self.stats_at.is_none_or(|t| now - t >= STATS_EVERY) {
+            self.stats_at = Some(now);
+            for &ch in &self.lanes {
+                self.center_target[ch] = self.cache.center(ch);
+            }
+            if self.gain != Gain::Fixed
+                && let Some(r) = self.cache.typical_range(&self.lanes)
+            {
+                self.tile_target = r * 1.5;
+            }
+            if self.gain == Gain::AutoChannel {
+                for &ch in &self.lanes {
+                    if let Some(r) = self.cache.range(ch) {
+                        self.channel_target[ch] = r * 1.5;
+                    }
+                }
+            }
+        }
+        for &ch in &self.lanes {
+            // A lane that just scrolled into view gets its centre at once.
+            if self.center_target[ch].is_nan() {
+                self.center_target[ch] = self.cache.center(ch);
+            }
+            ease(&mut self.center[ch], self.center_target[ch]);
+            if self.gain == Gain::AutoChannel {
+                ease(&mut self.channel_scale[ch], self.channel_target[ch]);
+            }
+        }
+        if self.gain != Gain::Fixed {
+            ease(&mut self.tile_scale, self.tile_target);
         }
     }
 
@@ -838,12 +1109,37 @@ impl TimeSeriesTile {
     }
 }
 
+/// egui's hook into its own render pass: draws one tile's traces there.
+/// egui calls `paint` with the viewport already set to the plot rectangle
+/// and the scissor to its clip rectangle.
+///
+/// `CallbackTrait` is egui's interface (a trait, like a Python abstract base
+/// class); egui stores the callback as a trait object (`dyn CallbackTrait`)
+/// because each kind of callback is a different type.
+struct TraceCallback(TileDraw);
+
+impl egui_wgpu::CallbackTrait for TraceCallback {
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        render_pass: &mut eframe::wgpu::RenderPass<'static>,
+        _resources: &egui_wgpu::CallbackResources,
+    ) {
+        self.0.draw(render_pass);
+    }
+}
+
 /// A usable scale: finite and positive, else 1.
 fn valid_scale(s: f32) -> f32 {
     if s.is_finite() && s > 0.0 { s } else { 1.0 }
 }
 
+/// Moves `v` 5 % of the way to `target` (all the way if `v` isn't set
+/// yet). A missing target (NaN: no data) leaves `v` alone.
 fn ease(v: &mut f32, target: f32) {
+    if !target.is_finite() {
+        return;
+    }
     *v = if v.is_finite() {
         *v + (target - *v) * 0.05
     } else {

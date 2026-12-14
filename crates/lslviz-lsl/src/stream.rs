@@ -423,9 +423,15 @@ impl Inlet {
         LslError::check(unsafe { (self.lsl.fns().set_postprocessing)(self.ptr, flags) })
     }
 
-    /// Pulls up to as many samples as fit into both buffers (interleaved
-    /// `data`, one timestamp per sample), waiting up to `timeout_s` for the
-    /// first one. Returns the number of samples (0 on timeout).
+    /// Pulls the samples that have arrived, up to as many as fit into both
+    /// buffers (interleaved `data`, one timestamp per sample), waiting up to
+    /// `timeout_s` for the first one. Returns the number of samples (0 on
+    /// timeout).
+    ///
+    /// Two liblsl calls: one sample with the timeout, then the rest that is
+    /// already there without waiting. (`lsl_pull_chunk_f` with a timeout
+    /// waits until the buffers are *full*: 100 ms of data at a time with
+    /// our buffers, so the view would advance in 100 ms steps.)
     ///
     /// **Hot path:** no allocation; liblsl writes straight into our buffers.
     pub fn pull_chunk_f32(
@@ -436,22 +442,82 @@ impl Inlet {
     ) -> Result<usize, LslError> {
         let c = self.channels.max(1);
         let samples = (data.len() / c).min(timestamps.len());
+        if samples == 0 {
+            return Ok(0);
+        }
         let mut ec = 0;
-        // SAFETY: we pass sizes no larger than the two buffers, which stay
+        // SAFETY: `data` holds at least `c` values (samples ≥ 1) and stays
         // borrowed (exclusively) for the whole call.
-        let written = unsafe {
-            (self.lsl.fns().pull_chunk_f)(
+        let t = unsafe {
+            (self.lsl.fns().pull_sample_f)(
                 self.ptr,
                 data.as_mut_ptr(),
-                timestamps.as_mut_ptr(),
-                (samples * c) as c_ulong,
-                samples as c_ulong,
+                c as i32,
                 timeout_s,
                 &mut ec,
             )
         };
         LslError::check(ec)?;
-        Ok(written as usize / c)
+        if t == 0.0 {
+            return Ok(0);
+        }
+        timestamps[0] = t;
+        let (data, timestamps) = (&mut data[c..], &mut timestamps[1..]);
+        // SAFETY: as above; the sizes are those of the remaining buffers.
+        let written = unsafe {
+            (self.lsl.fns().pull_chunk_f)(
+                self.ptr,
+                data.as_mut_ptr(),
+                timestamps.as_mut_ptr(),
+                ((samples - 1) * c) as c_ulong,
+                (samples - 1) as c_ulong,
+                0.0,
+                &mut ec,
+            )
+        };
+        LslError::check(ec)?;
+        Ok(1 + written as usize / c)
+    }
+
+    /// Pulls one sample of a string stream (one string per channel) into
+    /// `out` (cleared first), waiting up to `timeout_s`. Returns its
+    /// timestamp, or `None` on timeout. Allocates; meant for low-rate marker
+    /// streams. Invalid UTF-8 is replaced, not an error.
+    pub fn pull_sample_strings(
+        &mut self,
+        out: &mut Vec<String>,
+        timeout_s: f64,
+    ) -> Result<Option<f64>, LslError> {
+        out.clear();
+        let mut ptrs: Vec<*mut c_char> = vec![std::ptr::null_mut(); self.channels.max(1)];
+        let mut ec = 0;
+        // SAFETY: `ptrs` has room for `ptrs.len()` pointers, which liblsl
+        // fills with strings it allocates (or leaves null on timeout).
+        let ts = unsafe {
+            (self.lsl.fns().pull_sample_str)(
+                self.ptr,
+                ptrs.as_mut_ptr(),
+                ptrs.len() as i32,
+                timeout_s,
+                &mut ec,
+            )
+        };
+        for p in ptrs {
+            if p.is_null() {
+                continue;
+            }
+            // SAFETY: liblsl returned a NUL-terminated string that stays
+            // valid until we free it, right after copying it.
+            out.push(
+                unsafe { std::ffi::CStr::from_ptr(p) }
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            // SAFETY: allocated by liblsl for us; freed exactly once, here.
+            unsafe { (self.lsl.fns().destroy_string)(p) };
+        }
+        LslError::check(ec)?;
+        Ok((ts != 0.0).then_some(ts))
     }
 
     /// The stream's full metadata, including `<desc>` (channel labels,

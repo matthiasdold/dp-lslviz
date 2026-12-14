@@ -14,9 +14,9 @@
 mod discovery;
 mod gui;
 mod ingest;
+mod markers;
 mod monitor;
 mod telemetry;
-mod view;
 
 // Tests check that hot paths don't allocate (AGENTS.md).
 #[cfg(test)]
@@ -74,6 +74,8 @@ enum Command {
         /// Seconds of history kept per stream (as the viewer will).
         #[arg(long, default_value_t = 20.0)]
         history: f64,
+        #[command(flatten)]
+        filters: monitor::FilterArgs,
     },
 }
 
@@ -110,9 +112,10 @@ fn run(cli: Cli) -> Result<()> {
             wait,
             seconds,
             history,
+            filters,
         }) => {
             let raw = raw_history(cli.raw_history, history)?;
-            monitor::run(&load()?, wait, seconds, history, raw)
+            monitor::run(&load()?, wait, seconds, history, raw, &filters)
         }
     }
 }
