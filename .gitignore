@@ -17,11 +17,10 @@ flamegraph.svg
 
 # ---- Data -------------------------------------------------------------------
 # Recordings can be many GB and must not end up in git.
-# Ignored in every folder, at any depth.
-# Exception: small test fixtures go in a `fixtures/` folder and are kept.
+# Ignored in every folder, at any depth, with no exceptions on `main`.
+# Small CI fixtures will live on the `develop` branch only.
 **/*.xdf
 **/*.xdfz
-!**/fixtures/**/*.xdf
 # Sidecar LOD caches written next to XDF files (the name may still change)
 *.lslviz-cache
 

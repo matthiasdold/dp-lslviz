@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+# `cargo new crates/<name>` (or tools/<name>) adds new crates here automatically
+# and makes them inherit `[workspace.package]` and `[workspace.lints]`.
+members = []
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+# ---------------------------------------------------------------------------
+# Lints: every member crate opts in with `[lints] workspace = true`
+# (cargo new does this automatically).
+# ---------------------------------------------------------------------------
+[workspace.lints.rust]
+# `unsafe` is only allowed where a crate explicitly opts out at its root with
+# `#![allow(unsafe_code)]` plus a comment explaining why (liblsl FFI crate).
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+perf = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+cloned_instead_of_copied = "warn"
+inefficient_to_string = "warn"
+large_types_passed_by_value = "warn"
+
+# ---------------------------------------------------------------------------
+# Build profiles
+# ---------------------------------------------------------------------------
+[profile.release]
+lto = "thin"
+debug = "line-tables-only" # profilers (Tracy, perf, VTune) can map hot spots to source lines
+
+# Our own code: light optimisation so a 100 ch × 22 kHz stream is usable in
+# debug builds, while staying debuggable.
+[profile.dev]
+opt-level = 1
+
+# Dependencies (wgpu, egui, liblsl, …): fully optimised even in debug builds.
+# They are compiled once and cached, so this costs nothing on rebuilds.
+[profile.dev.package."*"]
+opt-level = 3
