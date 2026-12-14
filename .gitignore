@@ -1,0 +1,45 @@
+# ---- Rust / Cargo ----------------------------------------------------------
+/target/
+**/*.rs.bk
+# MSVC debug symbols (Windows)
+*.pdb
+# Cargo.lock is committed on purpose: this is an application, and the lock file
+# makes builds reproducible across Linux, Windows and macOS.
+
+# ---- Profiling and benchmarks -----------------------------------------------
+# (Criterion writes its reports to target/criterion, which /target/ already covers)
+perf.data
+perf.data.old
+flamegraph.svg
+*.tracy
+*.profraw
+*.profdata
+
+# ---- Data -------------------------------------------------------------------
+# Recordings can be many GB and must not end up in git.
+# Ignored in every folder, at any depth.
+# Exception: small test fixtures go in a `fixtures/` folder and are kept.
+**/*.xdf
+**/*.xdfz
+!**/fixtures/**/*.xdf
+# Sidecar LOD caches written next to XDF files (the name may still change)
+*.lslviz-cache
+
+# ---- Editors and IDEs --------------------------------------------------------
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.fleet/
+.zed/
+
+# ---- Operating systems -------------------------------------------------------
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- Local configuration and secrets -----------------------------------------
+.env
+.env.*
+.claude/settings.local.json
