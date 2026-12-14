@@ -78,6 +78,50 @@ pub mod postprocessing {
     pub const THREADSAFE: u32 = 8;
 }
 
+/// Fields liblsl's XML parser requires (numbers parsed with `stod`/`stoi`,
+/// and a non-empty uid), with placeholder values, plus the session id:
+/// without it the outlet answers no query (resolvers ask for session
+/// `default`).
+const REQUIRED_FIELDS: [(&str, &str); 8] = [
+    ("session_id", "default"),
+    ("version", "1.1"),
+    ("created_at", "0"),
+    ("uid", "replaced-by-the-outlet"),
+    ("v4data_port", "0"),
+    ("v4service_port", "0"),
+    ("v6data_port", "0"),
+    ("v6service_port", "0"),
+];
+
+/// Adds the [`REQUIRED_FIELDS`] that are missing or empty among the
+/// top-level fields of `<info>` (those before `<desc>`).
+fn complete_info_xml(xml: &str) -> String {
+    let Some(end) = xml.find("<desc").or_else(|| xml.rfind("</info>")) else {
+        return xml.to_string(); // not a stream description; liblsl will say why
+    };
+    let (mut head, tail) = (xml[..end].to_string(), &xml[end..]);
+    for (tag, value) in REQUIRED_FIELDS {
+        let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+        let filled = match (head.find(&open), head.find(&close)) {
+            (Some(a), Some(b)) if b > a => !head[a + open.len()..b].trim().is_empty(),
+            _ => false,
+        };
+        if filled {
+            continue;
+        }
+        // Drop an empty or self-closing element, then add the value.
+        for empty in [
+            format!("{open}{close}"),
+            format!("<{tag}/>"),
+            format!("<{tag} />"),
+        ] {
+            head = head.replace(&empty, "");
+        }
+        head.push_str(&format!("{open}{value}{close}"));
+    }
+    head + tail
+}
+
 fn cstring(s: &str) -> Result<CString, LslError> {
     CString::new(s).map_err(|_| LslError::Nul(s.to_string()))
 }
@@ -147,6 +191,37 @@ impl StreamInfo {
             lsl: lsl.clone(),
             ptr,
         })
+    }
+
+    /// A stream description from its complete XML, as recorded in an XDF
+    /// stream header: name, type, format, rate and the whole `<desc>`
+    /// (channel labels, units, amplifier settings, …) are kept. An outlet
+    /// made from it gets its own uid, hostname and creation time.
+    ///
+    /// liblsl insists on a few fields an outlet replaces anyway (`uid`,
+    /// `version`, `created_at`, the four ports) and on a session id;
+    /// missing or empty ones are filled in first, so headers from any
+    /// recorder work.
+    pub fn from_xml(lsl: &Lsl, xml: &str) -> Result<StreamInfo, LslError> {
+        let x = cstring(&complete_info_xml(xml))?;
+        // SAFETY: `x` is a valid NUL-terminated string for the whole call;
+        // liblsl parses it into a new object that we own from here on.
+        let ptr = unsafe { (lsl.fns().streaminfo_from_xml)(x.as_ptr()) };
+        if ptr.is_null() {
+            return Err(LslError::Create("stream info from XML"));
+        }
+        let info = StreamInfo {
+            lsl: lsl.clone(),
+            ptr,
+        };
+        // liblsl reports a parse error as the name "(invalid: reason)".
+        let name = info.name();
+        if let Some(reason) = name.strip_prefix("(invalid: ") {
+            return Err(LslError::InvalidXml(
+                reason.trim_end_matches(')').to_string(),
+            ));
+        }
+        Ok(info)
     }
 
     /// Adds `<channels><channel><label>…` entries to the metadata.
@@ -289,6 +364,38 @@ pub fn resolve_all(lsl: &Lsl, wait_s: f64) -> Result<Vec<StreamInfo>, LslError> 
 
 // ---------------------------------------------------------------------------
 
+/// Interleaved values of a chunk in a stream's own type, for
+/// [`Outlet::push_chunk_stamped`]. An enum of slices: one function serves
+/// every numeric type, and the caller doesn't have to convert (republishing
+/// stays lossless).
+#[derive(Clone, Copy, Debug)]
+pub enum Values<'a> {
+    F32(&'a [f32]),
+    F64(&'a [f64]),
+    I8(&'a [i8]),
+    I16(&'a [i16]),
+    I32(&'a [i32]),
+    I64(&'a [i64]),
+}
+
+impl Values<'_> {
+    /// Number of values (samples × channels).
+    pub fn len(&self) -> usize {
+        match self {
+            Values::F32(v) => v.len(),
+            Values::F64(v) => v.len(),
+            Values::I8(v) => v.len(),
+            Values::I16(v) => v.len(),
+            Values::I32(v) => v.len(),
+            Values::I64(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Publishes a stream on the network.
 pub struct Outlet {
     lsl: Lsl,
@@ -338,6 +445,73 @@ impl Outlet {
                 data.as_ptr(),
                 data.len() as c_ulong,
                 timestamp,
+                1,
+            )
+        };
+        LslError::check(ec)
+    }
+
+    /// Pushes interleaved samples in their own value type, with one
+    /// timestamp per sample (`local_clock` seconds), as a republisher needs
+    /// (gaps and jitter of a recording are kept).
+    ///
+    /// **Hot path:** no allocation.
+    pub fn push_chunk_stamped(&self, data: Values<'_>, timestamps: &[f64]) -> Result<(), LslError> {
+        let n = data.len();
+        if self.channels == 0 || n != timestamps.len() * self.channels {
+            return Err(LslError::Argument);
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let f = self.lsl.fns();
+        let (out, ts, len) = (self.ptr, timestamps.as_ptr(), n as c_ulong);
+        // SAFETY: `data` holds `n` values and `timestamps` `n / channels`
+        // timestamps, both valid for the whole call; liblsl copies them
+        // before returning. Each arm calls the function for exactly that
+        // value type.
+        let ec = unsafe {
+            match data {
+                Values::F32(v) => (f.push_chunk_ftnp)(out, v.as_ptr(), len, ts, 1),
+                Values::F64(v) => (f.push_chunk_dtnp)(out, v.as_ptr(), len, ts, 1),
+                Values::I64(v) => (f.push_chunk_ltnp)(out, v.as_ptr(), len, ts, 1),
+                Values::I32(v) => (f.push_chunk_itnp)(out, v.as_ptr(), len, ts, 1),
+                Values::I16(v) => (f.push_chunk_stnp)(out, v.as_ptr(), len, ts, 1),
+                // i8 and c_char have the same size; only the sign
+                // convention of `char` differs between platforms.
+                Values::I8(v) => (f.push_chunk_ctnp)(out, v.as_ptr().cast::<c_char>(), len, ts, 1),
+            }
+        };
+        LslError::check(ec)
+    }
+
+    /// Pushes string samples (`values`: interleaved, one per channel) with
+    /// one timestamp per sample. Allocates (C strings); meant for marker
+    /// streams.
+    pub fn push_strings_stamped(
+        &self,
+        values: &[&str],
+        timestamps: &[f64],
+    ) -> Result<(), LslError> {
+        if self.channels == 0 || values.len() != timestamps.len() * self.channels {
+            return Err(LslError::Argument);
+        }
+        if values.is_empty() {
+            return Ok(());
+        }
+        let owned = values
+            .iter()
+            .map(|s| cstring(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+        // SAFETY: `ptrs` holds `values.len()` valid C strings (kept alive by
+        // `owned`) and `timestamps` the matching count; liblsl copies both.
+        let ec = unsafe {
+            (self.lsl.fns().push_chunk_strtnp)(
+                self.ptr,
+                ptrs.as_ptr(),
+                ptrs.len() as c_ulong,
+                timestamps.as_ptr(),
                 1,
             )
         };
@@ -554,5 +728,30 @@ impl Drop for Inlet {
     fn drop(&mut self) {
         // SAFETY: we own `self.ptr` and it is destroyed exactly once, here.
         unsafe { (self.lsl.fns().destroy_inlet)(self.ptr) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_required_fields_are_filled_in_before_desc() {
+        let xml = "<info><name>n</name><uid></uid><version/>\
+                   <desc><uid>inside desc, untouched</uid></desc></info>";
+        let done = complete_info_xml(xml);
+        let head = &done[..done.find("<desc").expect("desc kept")];
+        for (tag, value) in REQUIRED_FIELDS {
+            assert_eq!(head.matches(&format!("<{tag}>")).count(), 1, "{tag}");
+            assert!(head.contains(&format!("<{tag}>{value}</{tag}>")), "{tag}");
+        }
+        assert!(done.ends_with("<desc><uid>inside desc, untouched</uid></desc></info>"));
+        // Filled fields stay as they are.
+        let full = complete_info_xml(&done.replace("replaced-by-the-outlet", "abc"));
+        assert!(full.contains("<uid>abc</uid>"));
+        // Without <desc>: inserted before </info>.
+        assert!(
+            complete_info_xml("<info><name>n</name></info>").ends_with("</v6service_port></info>")
+        );
     }
 }

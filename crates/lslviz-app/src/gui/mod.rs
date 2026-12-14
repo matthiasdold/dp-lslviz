@@ -34,7 +34,9 @@
 
 mod chrome;
 mod colour;
+mod follow;
 mod layout;
+mod playback;
 mod streams;
 mod theme;
 mod timeseries;
@@ -56,6 +58,7 @@ use crate::markers::MarkerSubscription;
 use crate::telemetry::Sampler;
 use colour::{Colormap, ColourMode};
 use layout::{Grid, Place, TileId, drop_target};
+use playback::PlaybackUi;
 use streams::{MarkerSlot, Slot, StreamId};
 use theme::{ACCENT, CANVAS, MARKERS, ThemeChoice};
 use timeseries::{Action, DrawCtx, MarkerView, TimeSeriesTile};
@@ -229,6 +232,12 @@ struct App {
     high_perf: bool,
     meter: Meter,
     sampler: Option<Sampler>,
+    /// The Playback tab and its player (M8).
+    playback: PlaybackUi,
+    /// Smooth scrolling of the live view's right edge.
+    follow: follow::Follow,
+    /// Origin of the steady clock `follow` runs on.
+    started: Instant,
 }
 
 impl App {
@@ -304,6 +313,9 @@ impl App {
             sampler: Sampler::start()
                 .inspect_err(|e| log::warn!("no CPU/memory telemetry: {e}"))
                 .ok(),
+            playback: PlaybackUi::new(),
+            follow: follow::Follow::default(),
+            started: Instant::now(),
         }
     }
 
@@ -371,6 +383,17 @@ impl App {
                     d.recycle(known_markers);
                 }
                 self.set_found(rest);
+                // Republished XDF streams get a tile each (UI.md §4,
+                // auto-add); existing tiles were reconnected above.
+                let replayed: Vec<String> = self
+                    .found
+                    .iter()
+                    .filter(|f| f.is_trace && self.playback.take_tile(&f.meta.source_id))
+                    .map(|f| f.meta.uid.clone())
+                    .collect();
+                for uid in replayed {
+                    self.add_tile(Pick::Found(uid), Place::NewColumn);
+                }
                 if self.auto_add && self.tiles.is_empty() {
                     // The busiest stream: the stress test's main stream.
                     let best = self
@@ -394,7 +417,8 @@ impl App {
         let wanted = self.tiles.is_empty()
             || self.panel == Some(Panel::Streams)
             || self.slots.iter().any(|s| s.sub.is_none())
-            || self.marker_slots.iter().any(|m| m.sub.is_none());
+            || self.marker_slots.iter().any(|m| m.sub.is_none())
+            || self.playback.awaiting();
         self.next_lookup = wanted.then(|| Instant::now() + LOOKUP_EVERY);
     }
 
@@ -568,6 +592,10 @@ impl App {
 
     /// Sets this frame's `time.end_t` (U3: one time axis for all tiles).
     fn update_end_time(&mut self) {
+        // Tracked while frozen too, so unfreezing continues smoothly.
+        let live = self
+            .follow
+            .update(self.started.elapsed().as_secs_f64(), self.newest_time());
         if self.time.frozen {
             // Frozen before any data arrived: freeze at the first data.
             if self.time.frozen_at.is_none() {
@@ -576,15 +604,9 @@ impl App {
             self.time.end_t = self.time.frozen_at.map(|f| f - self.time.pan_s);
             return;
         }
-        let newest = self.newest_time();
-        // Never step back by a little: a stream's anchors carry a few ms of
-        // jitter, and moving the view back and forth by one column would
-        // flicker. A real jump back (a source restarted with another clock)
-        // is followed.
-        self.time.end_t = match (self.time.end_t, newest) {
-            (Some(prev), Some(n)) if n < prev && prev - n < 1.0 => Some(prev),
-            (_, n) => n,
-        };
+        // Not simply the newest sample: data arrives in chunks, and the view
+        // would jump with them (see `follow`).
+        self.time.end_t = live;
     }
 
     /// Pans by `d` seconds (positive: back in time). Freezes first.
@@ -887,6 +909,21 @@ impl eframe::App for App {
         }
         self.poll_discovery();
         self.check_subscriptions();
+        self.playback.poll(self.lsl.as_ref().ok());
+        if std::mem::take(&mut self.playback.lookup) {
+            self.refresh();
+        }
+        // An XDF file dropped onto the window is opened for playback.
+        let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
+        if let (Some(path), Ok(lsl)) = (dropped, &self.lsl) {
+            self.playback.open(lsl, &path);
+            self.tab = Tab::Playback;
+        }
+        if self.playback.animating() {
+            // The position and the indexing spinner move by themselves;
+            // 10 Hz is plenty for a clock and a seek bar.
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         if self.next_lookup.is_some_and(|t| Instant::now() >= t) {
             self.next_lookup = None;
             self.refresh();
@@ -916,7 +953,7 @@ impl eframe::App for App {
             Tab::Playback => {
                 egui::Panel::top("playback-file")
                     .frame(bar(8))
-                    .show(ui, chrome::playback_file_bar);
+                    .show(ui, |ui| self.playback.file_bar(ui, self.lsl.as_ref().ok()));
             }
         }
         egui::Panel::bottom("status")
@@ -932,7 +969,7 @@ impl eframe::App for App {
                     self.canvas(ui);
                     tiles_time = t.elapsed();
                 }
-                Tab::Playback => chrome::playback_tab(ui),
+                Tab::Playback => self.playback.tab(ui),
             });
         if self.tab == Tab::Viz {
             self.panels(&ctx);

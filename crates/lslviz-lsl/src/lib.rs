@@ -40,5 +40,5 @@ mod stream;
 pub use error::LslError;
 pub use library::{LIBRARY_ENV_VAR, Lsl};
 pub use stream::{
-    ChannelDesc, ChannelFormat, Inlet, Outlet, StreamInfo, postprocessing, resolve_all,
+    ChannelDesc, ChannelFormat, Inlet, Outlet, StreamInfo, Values, postprocessing, resolve_all,
 };

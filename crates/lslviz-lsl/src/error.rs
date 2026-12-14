@@ -27,6 +27,9 @@ pub enum LslError {
     /// A text argument contained a NUL byte, which C strings can't hold.
     #[error("text contains a NUL byte: {0:?}")]
     Nul(String),
+    /// A stream description in XML that liblsl rejected (its reason).
+    #[error("invalid stream description: {0}")]
+    InvalidXml(String),
     /// liblsl returned no object (it logs the reason itself).
     #[error("liblsl could not create the {0}")]
     Create(&'static str),

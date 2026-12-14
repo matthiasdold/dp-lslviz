@@ -28,6 +28,7 @@
 mod error;
 mod format;
 mod reader;
+pub mod writer;
 mod xml;
 
 pub use error::{Result, XdfError};
@@ -36,6 +37,7 @@ pub use reader::{
     ChunkEntry, ClockFit, ClockOffset, SampleBlock, SampleData, SampleReader, Stream, StreamFooter,
     StreamInfo, XdfFile,
 };
+pub use writer::XdfWriter;
 
 /// Every XDF file starts with these 4 bytes.
 pub const MAGIC: &[u8; 4] = b"XDF:";

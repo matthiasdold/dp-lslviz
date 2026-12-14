@@ -1,0 +1,17 @@
+[package]
+name = "lslviz-replay"
+description = "Republishes XDF files as paced LSL streams"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+lslviz-lsl.workspace = true
+lslviz-xdf.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+lslviz-testutil.workspace = true
+
+[lints]
+workspace = true

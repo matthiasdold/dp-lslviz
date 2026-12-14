@@ -6,7 +6,9 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use lslviz_lsl::{ChannelFormat, Inlet, Lsl, Outlet, StreamInfo, postprocessing, resolve_all};
+use lslviz_lsl::{
+    ChannelFormat, Inlet, Lsl, Outlet, StreamInfo, Values, postprocessing, resolve_all,
+};
 use lslviz_testutil::{CountingAlloc, assert_no_alloc};
 
 #[global_allocator]
@@ -194,4 +196,108 @@ fn string_markers_roundtrip() {
     };
     assert_eq!(out, ["stim ü"]);
     assert!((ts - t).abs() < 1e-6, "timestamp {ts} vs {t}");
+}
+
+/// Waits until the stream with `source_id` is discoverable.
+fn find(lsl: &Lsl, source_id: &str) -> StreamInfo {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let all = resolve_all(lsl, 1.0).expect("resolve");
+        if let Some(i) = all.into_iter().find(|i| i.source_id() == source_id) {
+            return i;
+        }
+        assert!(Instant::now() < deadline, "own stream not discovered");
+    }
+}
+
+#[test]
+#[ignore = "needs liblsl: run `cargo fetch-liblsl`, then `cargo test -p lslviz-lsl -- --ignored`"]
+fn republish_from_recorded_xml_with_typed_stamped_chunks() {
+    let lsl = lsl();
+    let source_id = format!("lslviz-replay-test-{}", std::process::id());
+    // A header as LabRecorder writes it into XDF, including fields an
+    // outlet must replace (uid, hostname).
+    let xml = format!(
+        "<?xml version=\"1.0\"?><info><name>lslviz-test-int16</name><type>EEG</type>\
+         <channel_count>2</channel_count><nominal_srate>100</nominal_srate>\
+         <channel_format>int16</channel_format><source_id>{source_id}</source_id>\
+         <uid>recorded-uid</uid><hostname>recorder-pc</hostname>\
+         <desc><channels><channel><label>Fz</label><unit>uV</unit></channel>\
+         <channel><label>Cz</label><unit>uV</unit></channel></channels>\
+         <amplifier>test-amp</amplifier></desc></info>"
+    );
+    let info = StreamInfo::from_xml(&lsl, &xml).expect("from xml");
+    assert_eq!(info.channel_format(), ChannelFormat::Int16);
+    let outlet = Outlet::new(&info, 0, 10).expect("outlet");
+    let found = find(&lsl, &source_id);
+    assert_ne!(found.uid(), "recorded-uid", "an outlet gets its own uid");
+    let mut inlet = Inlet::new(&found, 5, true).expect("inlet");
+    inlet.open(5.0).expect("open");
+    let full = inlet.full_info(5.0).expect("full info");
+    let labels: Vec<String> = full.channels().into_iter().map(|c| c.label).collect();
+    assert_eq!(labels, ["Fz", "Cz"]);
+
+    // Three samples with irregular (recorded) timestamps, a gap included.
+    let t = lsl.local_clock();
+    let stamps = [t, t + 0.01, t + 0.05];
+    let values: [i16; 6] = [1, -1, 300, -300, i16::MAX, i16::MIN];
+    outlet
+        .push_chunk_stamped(Values::I16(&values), &stamps)
+        .expect("push");
+    let (mut data, mut ts) = (vec![0.0f32; 20], vec![0.0f64; 10]);
+    let mut got = 0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while got < 3 {
+        let n = inlet
+            .pull_chunk_f32(&mut data[got * 2..], &mut ts[got..], 0.2)
+            .expect("pull");
+        got += n;
+        assert!(Instant::now() < deadline, "chunk not received");
+    }
+    assert_eq!(&data[..6], &[1.0, -1.0, 300.0, -300.0, 32767.0, -32768.0]);
+    for (a, b) in ts[..3].iter().zip(stamps) {
+        assert!((a - b).abs() < 1e-6, "timestamp {a} vs {b}");
+    }
+    // Wrong lengths are rejected, not passed to liblsl.
+    assert!(
+        outlet
+            .push_chunk_stamped(Values::I16(&values), &stamps[..2])
+            .is_err()
+    );
+}
+
+#[test]
+#[ignore = "needs liblsl: run `cargo fetch-liblsl`, then `cargo test -p lslviz-lsl -- --ignored`"]
+fn stamped_string_chunks_roundtrip() {
+    let lsl = lsl();
+    let source_id = format!("lslviz-strtnp-{}", std::process::id());
+    let info = StreamInfo::new(
+        &lsl,
+        "lslviz-test-str",
+        "Markers",
+        1,
+        0.0,
+        ChannelFormat::String,
+        &source_id,
+    )
+    .expect("info");
+    let outlet = Outlet::new(&info, 0, 10).expect("outlet");
+    let mut inlet = Inlet::new(&find(&lsl, &source_id), 5, true).expect("inlet");
+    inlet.open(5.0).expect("open");
+    let t = lsl.local_clock();
+    outlet
+        .push_strings_stamped(&["a", "b c"], &[t, t + 0.5])
+        .expect("push");
+    let mut out = Vec::new();
+    for (want, wt) in [("a", t), ("b c", t + 0.5)] {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ts = loop {
+            if let Some(ts) = inlet.pull_sample_strings(&mut out, 0.2).expect("pull") {
+                break ts;
+            }
+            assert!(Instant::now() < deadline, "marker not received");
+        };
+        assert_eq!(out, [want]);
+        assert!((ts - wt).abs() < 1e-6);
+    }
 }

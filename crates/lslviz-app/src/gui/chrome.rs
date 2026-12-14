@@ -37,7 +37,6 @@ fn hz_field(ui: &mut Ui, value: &mut f64, max: f64, enabled: bool) -> bool {
     r.drag_stopped() || (r.changed() && !r.dragged())
 }
 
-const M8: &str = "XDF playback arrives in milestone M8";
 const M10: &str = "PSD and TFR tiles arrive in milestone M10";
 const LATER: &str = "Workspace files (YAML) come in a later round";
 
@@ -197,7 +196,7 @@ impl App {
         });
     }
 
-    pub(super) fn status_bar(&self, ui: &mut Ui) {
+    pub(super) fn status_bar(&mut self, ui: &mut Ui) {
         let dark = ui.visuals().dark_mode;
         ui.horizontal(|ui| {
             ui.style_mut().override_font_id = Some(egui::FontId::monospace(11.5));
@@ -276,7 +275,7 @@ impl App {
                 ui.colored_label(ui.visuals().error_fg_color, format!("discovery: {e}"));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.weak("playback –").on_hover_text(M8);
+                self.playback.mini_transport(ui);
             });
         });
     }
@@ -832,59 +831,4 @@ impl App {
 
 fn stream_text(name: &str, channels: usize, rate: f64) -> String {
     format!("{name} ({channels} ch · {})", rate_text(rate))
-}
-
-/// Playback tab: the file line (UI.md §4).
-pub(super) fn playback_file_bar(ui: &mut Ui) {
-    ui.horizontal(|ui| {
-        ui.add_enabled(false, Button::new("Open XDF…"))
-            .on_disabled_hover_text(M8);
-        ui.add_enabled(false, Button::new("Recent ▾"))
-            .on_disabled_hover_text(M8);
-        ui.separator();
-        ui.weak("No file open.");
-    });
-}
-
-/// Playback tab: streams in the file, transport, options (UI.md §4). The
-/// layout is final; everything is disabled until M8.
-pub(super) fn playback_tab(ui: &mut Ui) {
-    egui::Frame::group(ui.style())
-        .fill(ui.visuals().panel_fill)
-        .inner_margin(16.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.colored_label(WARN.get(ui.visuals().dark_mode), M8);
-            ui.weak("XDF files will be republished as LSL streams, so the Viz tab shows them through the same live path.");
-            ui.add_space(12.0);
-            ui.label(RichText::new("STREAMS IN FILE").small().strong());
-            ui.weak("—");
-            ui.add_space(12.0);
-            ui.separator();
-            ui.label(RichText::new("TRANSPORT").small().strong());
-            ui.add_enabled_ui(false, |ui| {
-                ui.horizontal(|ui| {
-                    let _ = ui.button("|◀");
-                    let _ = ui.button("▶ Play");
-                    let _ = ui.button("■");
-                    ui.label("Playback speed");
-                    let mut speed = String::from("1.0");
-                    ui.add(egui::TextEdit::singleline(&mut speed).desired_width(48.0));
-                    ui.label("×");
-                    let _ = ui.checkbox(&mut false.clone(), "Loop");
-                    ui.weak("00:00.0 / 00:00.0");
-                });
-                let mut pos = 0.0f32;
-                ui.add(egui::Slider::new(&mut pos, 0.0..=1.0).show_value(false));
-            });
-            ui.add_space(12.0);
-            ui.separator();
-            ui.label(RichText::new("OPTIONS").small().strong());
-            ui.add_enabled_ui(false, |ui| {
-                ui.horizontal(|ui| {
-                    let _ = ui.checkbox(&mut true.clone(), "Show republished streams in Viz (auto-add tiles)");
-                    let _ = ui.checkbox(&mut true.clone(), "Publish playback events");
-                });
-            });
-        });
 }

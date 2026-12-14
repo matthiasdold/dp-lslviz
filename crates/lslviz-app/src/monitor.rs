@@ -214,29 +214,51 @@ fn print_loop(
 fn mains_text(m: &Subscription) -> String {
     let rate = m.meta.rate;
     let n = rate.round() as usize;
-    let read = |plane| {
+    // The last second of channel `ch` of a plane, if there is one.
+    let read = |plane, ch: usize, v: &mut Vec<f32>| {
         let r = m.store.plane(plane);
         let end = r.written();
-        let mut v = vec![0.0f32; n];
-        (end >= n as u64 && r.read(0, end - n as u64, &mut v)).then(|| amplitude(&v, 50.0, rate))
+        v.resize(n, 0.0);
+        end >= n as u64 && r.read(ch, end - n as u64, v)
     };
-    match (
-        read(lslviz_core::Plane::Raw),
-        read(lslviz_core::Plane::Filtered),
-    ) {
-        (Some(raw), Some(filt)) if m.store.has_raw() => format!("{raw:.2} → {filt:.2}"),
-        (_, Some(filt)) => format!("{filt:.2}"),
-        _ => "–".into(),
+    // The channel with the strongest mains in the raw plane (the one a
+    // notch has to work on), then the same channel filtered.
+    let mut v = Vec::new();
+    let mut raw: Option<(usize, f64)> = None;
+    for ch in 0..m.meta.channels {
+        if read(lslviz_core::Plane::Raw, ch, &mut v) {
+            let a = amplitude(&v, 50.0, rate);
+            if raw.is_none_or(|(_, best)| a > best) {
+                raw = Some((ch, a));
+            }
+        }
+    }
+    let Some((ch, raw)) = raw else {
+        return "–".into();
+    };
+    if !read(lslviz_core::Plane::Filtered, ch, &mut v) {
+        return "–".into();
+    }
+    let filt = amplitude(&v, 50.0, rate);
+    if m.store.has_raw() {
+        format!("{raw:.2} → {filt:.2} (ch {ch})")
+    } else {
+        format!("{filt:.2} (ch {ch})")
     }
 }
 
-/// Amplitude of the frequency `f` in `x` (a single DFT bin, Goertzel style).
+/// Amplitude of the frequency `f` in `x`: one DFT bin with a Hann window,
+/// so slow drift and offsets don't leak into it (a plain rectangular
+/// window let a drifting channel read as "50 Hz").
 fn amplitude(x: &[f32], f: f64, rate: f64) -> f64 {
     let w = std::f64::consts::TAU * f / rate;
-    let (mut re, mut im) = (0.0, 0.0);
+    let n = x.len() as f64;
+    let (mut re, mut im, mut sum) = (0.0, 0.0, 0.0);
     for (k, &v) in x.iter().enumerate() {
-        re += f64::from(v) * (w * k as f64).cos();
-        im -= f64::from(v) * (w * k as f64).sin();
+        let hann = 0.5 - 0.5 * (std::f64::consts::TAU * k as f64 / n).cos();
+        re += hann * f64::from(v) * (w * k as f64).cos();
+        im -= hann * f64::from(v) * (w * k as f64).sin();
+        sum += hann;
     }
-    2.0 * re.hypot(im) / x.len() as f64
+    2.0 * re.hypot(im) / sum
 }

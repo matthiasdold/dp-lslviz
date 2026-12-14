@@ -6,6 +6,7 @@ members = [
     "crates/lslviz-core",
     "crates/lslviz-dsp",
     "crates/lslviz-xdf",
+    "crates/lslviz-replay",
     "crates/lslviz-lsl",
     "crates/lslviz-app",
     "crates/lslviz-testutil",
@@ -13,6 +14,7 @@ members = [
     "crates/lslviz-render",
     "tools/synth-outlet",
     "tools/xdf-inspect",
+    "tools/xdf-replay",
     "tools/ingest-bench",
     "tools/fetch-liblsl",
 ]
@@ -33,6 +35,7 @@ lslviz-dsp = { path = "crates/lslviz-dsp" }
 lslviz-testutil = { path = "crates/lslviz-testutil" }
 lslviz-lsl = { path = "crates/lslviz-lsl" }
 lslviz-xdf = { path = "crates/lslviz-xdf" }
+lslviz-replay = { path = "crates/lslviz-replay" }
 lslviz-log = { path = "crates/lslviz-log" }
 lslviz-render = { path = "crates/lslviz-render" }
 anyhow = "1"
@@ -44,6 +47,11 @@ clap = { version = "4", features = ["derive"] }
 # - links (opens URLs in a browser), web_screen_reader (web builds only).
 # `wgpu` keeps every wgpu backend: Vulkan, GL (software fallback), DX12, Metal.
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11", "clipboard"] }
+# Native "Open file" dialog for the Playback tab: Win32 on Windows, NSOpenPanel
+# on macOS, the XDG desktop portal (D-Bus, pure Rust) on Linux, with no GTK
+# build dependency. The portal client (zbus + a small async executor) runs
+# only while a dialog is open; afterwards its threads sleep.
+rfd = "0.15"
 # The trace renderer talks to wgpu directly. Same major version as eframe's
 # (egui-wgpu 0.38 → wgpu 30), so both use one wgpu; eframe enables the
 # backends. `wgsl`: shaders are written in WGSL.
@@ -51,8 +59,8 @@ wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
 # Views plain structs (`#[repr(C)]`) as bytes for GPU uploads, checked at
 # compile time. Already built for egui-wgpu, so it costs nothing extra.
 bytemuck = { version = "1", features = ["derive"] }
-# Dev-only: blocks on wgpu's async adapter/device requests in tests
-# (tiny, already in the tree through eframe).
+# Waits for a future on a plain thread: wgpu's adapter/device requests in
+# tests, rfd's file dialog in the app (tiny, already in the tree via eframe).
 pollster = "1"
 libloading = "0.8"
 log = "0.4"

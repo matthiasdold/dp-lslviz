@@ -310,6 +310,9 @@ fn ingest(
     let mut was_lost = false;
     let mut next_offset = Instant::now() + OFFSET_INTERVAL;
     let mut gaps = GapCounter::new(rate);
+    // A republished XDF file jumps in time on pause and seek: those are not
+    // lost samples (the recording's own gaps were counted when recording).
+    let count_gaps = !lslviz_replay::is_replay(&info.source_id());
     let max = ((rate * 0.1) as usize).max(64); // up to 100 ms per pull
     let mut data = vec![0.0f32; max * c];
     let mut filtered = vec![0.0f32; max * c];
@@ -393,7 +396,9 @@ fn ingest(
             live.process(out);
             planes.push(chunk, out);
         }
-        gaps.feed(&ts[..n]);
+        if count_gaps {
+            gaps.feed(&ts[..n]);
+        }
         stats.samples.fetch_add(n as u64, Ordering::Relaxed);
         stats.missing.store(gaps.missing, Ordering::Relaxed);
         stats.backsteps.store(gaps.backsteps, Ordering::Relaxed);

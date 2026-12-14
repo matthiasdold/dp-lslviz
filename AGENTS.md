@@ -206,20 +206,19 @@ Update this section whenever a crate is added.
 |---|---|---|---|
 | `crates/lslviz-core` | lib | ring, pyramid, raw/filtered planes (+ in-place re-filter), column query, time mapping, marker log | nothing (pure Rust) |
 | `crates/lslviz-dsp` | lib | biquads, comb notch, CAR, PSD/STFT on `f32` slices | nothing (pure Rust) |
-| `crates/lslviz-xdf` | lib | XDF parsing, chunk index, clock sync | no liblsl, no GUI |
+| `crates/lslviz-xdf` | lib | XDF parsing, chunk index, clock sync; in-memory writer for test data | no liblsl, no GUI |
 | `crates/lslviz-lsl` | lib | the only liblsl user (FFI, `unsafe` allowed) | `log` |
+| `crates/lslviz-replay` | lib | XDF → paced LSL outlets: play clock, feeder, player thread (M8) | `lslviz-lsl`, `lslviz-xdf`, `log` |
 | `crates/lslviz-render` | lib | per-tile column cache; wgpu trace renderer (column ring texture, one draw call per tile) | `lslviz-core`, `wgpu`, `bytemuck` (no egui) |
 | `crates/lslviz-app` | bin `dp-lslviz` | eframe app: wires threads and crates together | all libs |
 | `crates/lslviz-log` | lib (binaries only) | logging backend: Python levels, stderr, Python TCP log protocol, `LogArgs` | `log`, `clap` |
 | `crates/lslviz-testutil` | lib, **dev-only** | counting allocator for no-allocation tests (`unsafe` allowed) | nothing |
 | `tools/synth-outlet` | bin | synthetic stress-test streams | `lslviz-lsl`, `lslviz-log` |
 | `tools/xdf-inspect` | bin | lists XDF streams; index/decode benchmark | `lslviz-xdf` |
+| `tools/xdf-replay` | bin | republishes an XDF file headless (`--speed`, `--loop`, `--streams`) | `lslviz-replay`, `lslviz-lsl`, `lslviz-log` |
 | `tools/ingest-bench` | bin | store ingest + query benchmark on real XDF data | `lslviz-core`, `lslviz-xdf` |
 | `tools/log_receiver.py` | script | prints TCP log records (Python stdlib only) | — |
 | `tools/fetch-liblsl` | bin (`cargo fetch-liblsl`) | downloads the pinned official liblsl, verifies SHA-256, copies it to `target/{debug,release}` | nothing (uses system `curl`/`tar`) |
-
-Planned, added when their milestone starts: `lslviz-replay` (XDF → LSL outlets, M8)
-plus `tools/xdf-replay`.
 
 - Library crates hold the logic and the tests. Binaries stay thin.
 - Declare every dependency once in `[workspace.dependencies]`; members use

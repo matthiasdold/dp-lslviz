@@ -35,9 +35,15 @@ pub const HEADER_H: f32 = 30.0;
 /// Below this lane height, only every n-th label is drawn (UI.md §3.1).
 const LABEL_MIN_PX: f32 = 12.0;
 const STACK_PX: std::ops::RangeInclusive<f32> = 2.0..=120.0;
-/// How often auto-gain and centring re-read the columns (they read every
-/// column of every visible lane, ≈ 0.6 ms at the main stress load). The
-/// shown values ease towards the result every frame, so nothing jumps.
+/// How often centring re-reads the columns (it reads every column of every
+/// visible lane). The shown centres ease towards the result every frame, so
+/// nothing jumps.
+/// The gain slider spans this factor either way around 1×.
+const GAIN_SPAN: f32 = 1_000.0;
+/// What the text field accepts (beyond the slider's range).
+const GAIN_LIMITS: (f32, f32) = (1e-6, 1e6);
+/// Width of the gain slider in the tile header (points).
+const GAIN_SLIDER_W: f32 = 160.0;
 const STATS_EVERY: Duration = Duration::from_millis(250);
 
 /// How lanes fill the tile.
@@ -47,17 +53,6 @@ pub enum Stack {
     Fit,
     /// Fixed lane height in points; the tile scrolls.
     Px(f32),
-}
-
-/// How signal values map to lane height.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Gain {
-    /// Each channel scaled to its own range.
-    AutoChannel,
-    /// One scale for the tile: the median channel range.
-    AutoTile,
-    /// The user's value.
-    Fixed,
 }
 
 /// A marker stream as the tiles draw it.
@@ -117,9 +112,25 @@ pub struct TimeSeriesTile {
     /// free: the tile just reads the other plane.
     pub input: Plane,
     pub stack: Stack,
-    pub gain: Gain,
-    /// Signal units per lane height when [`Gain::Fixed`].
-    pub fixed_scale: f32,
+    /// Amplitude = `base` × `gain` points per signal unit.
+    ///
+    /// `base` is fitted to the data once (NaN until the first data; again
+    /// on "auto") so that a typical channel fills its lane at gain 1. It
+    /// is in points per unit, not per lane: changing the channel spacing
+    /// (offset slider) or the tile size leaves the amplitude alone. It
+    /// never follows the data by itself, so traces don't change size.
+    base: f32,
+    /// The user's multiplication factor (slider, text field, `+` / `-`,
+    /// Ctrl + wheel over the channel labels).
+    pub gain: f32,
+    /// The gain field's text while it is being edited, and whether the
+    /// last entry was invalid.
+    gain_text: String,
+    gain_invalid: bool,
+    /// The first fit sees only the first moments of data: it is refined
+    /// once, at this time, and never again by itself.
+    refine_at: Option<Instant>,
+    fitted_once: bool,
     pub scale_bar: bool,
     /// Overrides the global colour mode (UI.md §3.5).
     pub colour: Option<ColourMode>,
@@ -127,11 +138,6 @@ pub struct TimeSeriesTile {
     /// The pointer is over the body (for `+` / `-`).
     pub hovered: bool,
     // Per-frame state, kept so drawing doesn't allocate.
-    /// Shown scales (eased) and their targets (from the statistics).
-    tile_scale: f32,
-    tile_target: f32,
-    channel_scale: Vec<f32>,
-    channel_target: Vec<f32>,
     /// Per channel: the value drawn on the lane's middle line (eased) and
     /// its target. NaN until first computed.
     center: Vec<f32>,
@@ -160,16 +166,16 @@ impl TimeSeriesTile {
             stream,
             input: Plane::Filtered,
             stack: Stack::Fit,
-            gain: Gain::AutoTile,
-            fixed_scale: 1.0,
+            base: f32::NAN,
+            gain: 1.0,
+            gain_text: "1".into(),
+            gain_invalid: false,
+            refine_at: None,
+            fitted_once: false,
             scale_bar: false,
             colour: None,
             settings_open: false,
             hovered: false,
-            tile_scale: f32::NAN,
-            tile_target: f32::NAN,
-            channel_scale: Vec::new(),
-            channel_target: Vec::new(),
             center: Vec::new(),
             center_target: Vec::new(),
             stats_at: None,
@@ -184,46 +190,87 @@ impl TimeSeriesTile {
         }
     }
 
-    /// `+` / `-`: more or less gain (switches to a fixed gain).
+    /// `+` / `-`, Ctrl + wheel: multiplies the gain by `factor`.
     pub fn change_gain(&mut self, factor: f32) {
-        if self.gain != Gain::Fixed {
-            self.fix_gain();
+        self.set_gain(self.gain * factor);
+    }
+
+    fn set_gain(&mut self, gain: f32) {
+        if gain.is_finite() {
+            self.gain = gain.clamp(GAIN_LIMITS.0, GAIN_LIMITS.1);
+            self.refine_at = None; // the user's choice wins
         }
-        self.fixed_scale = (self.fixed_scale / factor).max(f32::MIN_POSITIVE);
     }
 
-    /// Switches to a fixed gain that starts where the automatic one is, so
-    /// the traces don't jump.
-    fn fix_gain(&mut self) {
-        self.fixed_scale = self.auto_tile_scale();
-        self.gain = Gain::Fixed;
+    /// Fits the amplitude to the data once more (at the next frame), at
+    /// gain 1.
+    fn refit_gain(&mut self) {
+        self.base = f32::NAN;
+        self.gain = 1.0;
     }
 
-    /// The automatic per-tile scale (signal units per lane).
-    fn auto_tile_scale(&self) -> f32 {
-        valid_scale(self.tile_scale)
+    /// Points per signal unit (1 until the first fit).
+    fn points_per_unit(&self) -> f32 {
+        valid_scale(self.base) * self.gain
     }
 
-    /// The per-tile scale in use: fixed or automatic.
-    fn current_tile_scale(&self) -> f32 {
-        if self.gain == Gain::Fixed {
-            valid_scale(self.fixed_scale)
+    /// Gain: "auto", a logarithmic slider and a free text field for the
+    /// factor (in a right-to-left layout, so added from the right).
+    fn gain_controls(&mut self, ui: &mut Ui, id: TileId) {
+        ui.label("×");
+        let field_id = egui::Id::unique(("gain-field", id));
+        let editing = ui.memory(|m| m.has_focus(field_id));
+        if !editing {
+            self.gain_text = fmt_sig(self.gain);
+        }
+        let mut field = egui::TextEdit::singleline(&mut self.gain_text)
+            .id(field_id)
+            .desired_width(44.0);
+        if self.gain_invalid {
+            field = field.text_color(ui.visuals().error_fg_color);
+        }
+        let r = ui.add(field).on_hover_text(if self.gain_invalid {
+            "Not a positive number: the gain stays as it was"
         } else {
-            self.auto_tile_scale()
+            "Gain factor: type any number (Enter applies)"
+        });
+        if r.lost_focus() {
+            match parse_factor(&self.gain_text) {
+                Some(g) => {
+                    self.gain_invalid = false;
+                    self.set_gain(g);
+                }
+                None => self.gain_invalid = true,
+            }
         }
-    }
-
-    /// Signal units per lane for channel `ch`.
-    fn scale_of(&self, ch: usize) -> f32 {
-        let s = match self.gain {
-            Gain::AutoChannel => self.channel_scale.get(ch).copied().unwrap_or(f32::NAN),
-            _ => self.current_tile_scale(),
-        };
-        if s.is_finite() && s > 0.0 {
-            s
-        } else {
-            self.current_tile_scale()
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = GAIN_SLIDER_W;
+            let mut g = self.gain;
+            if ui
+                .add(
+                    egui::Slider::new(&mut g, 1.0 / GAIN_SPAN..=GAIN_SPAN)
+                        .logarithmic(true)
+                        .show_value(false),
+                )
+                .on_hover_text(
+                    "Gain: multiplies the amplitude (Ctrl + wheel over the channel names)",
+                )
+                .changed()
+            {
+                self.set_gain(g);
+                self.gain_invalid = false;
+            }
+        });
+        if ui
+            .small_button("auto")
+            .on_hover_text(
+                "Fit the amplitude to the data shown now, at gain 1 (once; it stays fixed)",
+            )
+            .clicked()
+        {
+            self.refit_gain();
         }
+        ui.weak("Gain");
     }
 
     /// Draws the tile into `rect` and returns what the user asked for.
@@ -347,32 +394,8 @@ impl TimeSeriesTile {
                 self.settings_open = !self.settings_open;
             }
             gear = g.rect;
-            if self.gain == Gain::Fixed {
-                let speed = self.fixed_scale.abs().max(1e-9) * 0.01;
-                ui.add(
-                    egui::DragValue::new(&mut self.fixed_scale)
-                        .range(1e-9..=f32::MAX)
-                        .speed(speed)
-                        .max_decimals(4),
-                )
-                .on_hover_text("Signal units per lane (drag, or + / - over the tile)");
-            }
-            let selected = match self.gain {
-                Gain::AutoChannel => "auto/ch",
-                Gain::AutoTile => "auto",
-                Gain::Fixed => "fixed",
-            };
-            let mut gain = self.gain;
-            egui::ComboBox::from_id_salt(("gain", id))
-                .selected_text(selected)
-                .width(70.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut gain, Gain::AutoTile, "auto (per tile)");
-                    ui.selectable_value(&mut gain, Gain::AutoChannel, "auto (per channel)");
-                    ui.selectable_value(&mut gain, Gain::Fixed, "fixed");
-                });
-            self.set_gain(gain);
-            ui.weak("Gain");
+            // Right-to-left layout: the widgets appear in reverse order.
+            self.gain_controls(ui, id);
             let mut px = self.last_lane_h.clamp(*STACK_PX.start(), *STACK_PX.end());
             if ui
                 .add(
@@ -380,22 +403,17 @@ impl TimeSeriesTile {
                         .logarithmic(true)
                         .show_value(false),
                 )
-                .on_hover_text("Lane height (Shift + wheel). Fit: ≡ menu")
+                .on_hover_text(
+                    "Spacing between channels (Shift + wheel); the amplitude stays. \
+                     Fit all channels into the tile: ≡ menu",
+                )
                 .changed()
             {
                 self.stack = Stack::Px(px);
             }
-            ui.weak("Stack");
+            ui.weak("Offset");
         });
         gear
-    }
-
-    fn set_gain(&mut self, gain: Gain) {
-        if gain == Gain::Fixed && self.gain != Gain::Fixed {
-            self.fix_gain();
-        } else {
-            self.gain = gain;
-        }
     }
 
     /// The lanes: traces, labels, time axis, interaction.
@@ -539,7 +557,16 @@ impl TimeSeriesTile {
             self.hovered = true;
             let (scroll, zoom, shift) =
                 ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.shift));
-            if zoom != 1.0 {
+            // Over the channel names (the Y axis), Ctrl + wheel is the gain;
+            // over the traces, the time window. (egui reports Ctrl + wheel
+            // as a zoom factor.)
+            let on_y_axis = hover.is_some_and(|p| p.x < plot.left());
+            if on_y_axis {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            if zoom != 1.0 && on_y_axis {
+                self.change_gain(zoom);
+            } else if zoom != 1.0 {
                 actions.push(Action::Zoom(f64::from(1.0 / zoom)));
             } else if shift {
                 // egui turns Shift + wheel into horizontal scrolling.
@@ -629,7 +656,7 @@ impl TimeSeriesTile {
             let lane = Lane {
                 row: ch as u32,
                 y_mid: (lane_top(first + i) + lane_h / 2.0 - plot.top()) * ppp,
-                ppu: lane_h * ppp / self.scale_of(ch),
+                ppu: self.points_per_unit() * ppp,
                 center: self.center[ch],
                 thick: if is_sel {
                     cx.line_px.max(2.0)
@@ -778,7 +805,7 @@ impl TimeSeriesTile {
             );
         }
 
-        if self.scale_bar && self.gain != Gain::AutoChannel {
+        if self.scale_bar {
             let x = plot.right() - 10.0;
             let y = plot.bottom() - 4.0;
             painter.vline(
@@ -789,7 +816,7 @@ impl TimeSeriesTile {
             painter.text(
                 pos2(x - 4.0, y),
                 Align2::RIGHT_BOTTOM,
-                format!("{} /lane", fmt_sig(self.current_tile_scale())),
+                format!("{} /lane", fmt_sig(lane_h / self.points_per_unit())),
                 FontId::monospace(10.5),
                 weak,
             );
@@ -959,16 +986,12 @@ impl TimeSeriesTile {
         Shape::Vec(shapes)
     }
 
-    /// Auto-gain and centring: new targets from the column cache every
-    /// [`STATS_EVERY`], eased towards every frame so traces don't jump.
+    /// The one-time gain fit, and centring: new centres from the column
+    /// cache every [`STATS_EVERY`], eased towards every frame so traces don't
+    /// jump.
     fn update_scales(&mut self) {
         let n = self.cache.channels();
-        for v in [
-            &mut self.channel_scale,
-            &mut self.channel_target,
-            &mut self.center,
-            &mut self.center_target,
-        ] {
+        for v in [&mut self.center, &mut self.center_target] {
             if v.len() != n {
                 v.clear();
                 v.resize(n, f32::NAN);
@@ -980,18 +1003,22 @@ impl TimeSeriesTile {
             for &ch in &self.lanes {
                 self.center_target[ch] = self.cache.center(ch);
             }
-            if self.gain != Gain::Fixed
-                && let Some(r) = self.cache.typical_range(&self.lanes)
-            {
-                self.tile_target = r * 1.5;
-            }
-            if self.gain == Gain::AutoChannel {
-                for &ch in &self.lanes {
-                    if let Some(r) = self.cache.range(ch) {
-                        self.channel_target[ch] = r * 1.5;
-                    }
-                }
-            }
+        }
+        // The gain is fitted once (first data, or "auto"), never tracked.
+        let refine = self.refine_at.is_some_and(|t| now >= t);
+        if (!self.base.is_finite() || refine)
+            && let Some(r) = self.cache.typical_range(&self.lanes)
+            && r > 0.0
+        {
+            // The very first fit is refined once, 2 s later; "auto" isn't.
+            self.refine_at = if refine || self.fitted_once {
+                None
+            } else {
+                Some(now + Duration::from_secs(2))
+            };
+            self.fitted_once = true;
+            // A typical channel's range fills two thirds of its lane.
+            self.base = self.last_lane_h / (r * 1.5);
         }
         for &ch in &self.lanes {
             // A lane that just scrolled into view gets its centre at once.
@@ -999,12 +1026,6 @@ impl TimeSeriesTile {
                 self.center_target[ch] = self.cache.center(ch);
             }
             ease(&mut self.center[ch], self.center_target[ch]);
-            if self.gain == Gain::AutoChannel {
-                ease(&mut self.channel_scale[ch], self.channel_target[ch]);
-            }
-        }
-        if self.gain != Gain::Fixed {
-            ease(&mut self.tile_scale, self.tile_target);
         }
     }
 
@@ -1048,7 +1069,7 @@ impl TimeSeriesTile {
                         );
                         ui.end_row();
 
-                        ui.label("Stack");
+                        ui.label("Channel offset");
                         ui.horizontal(|ui| {
                             if ui.radio(self.stack == Stack::Fit, "fit").clicked() {
                                 self.stack = Stack::Fit;
@@ -1072,21 +1093,16 @@ impl TimeSeriesTile {
                         ui.end_row();
 
                         ui.label("Gain");
-                        ui.vertical(|ui| {
-                            let mut gain = self.gain;
-                            ui.radio_value(&mut gain, Gain::AutoTile, "auto per tile");
-                            ui.radio_value(&mut gain, Gain::AutoChannel, "auto per channel");
-                            ui.radio_value(&mut gain, Gain::Fixed, "fixed");
-                            self.set_gain(gain);
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{}× (fixed)", fmt_sig(self.gain)));
+                            if ui.button("Fit to data").clicked() {
+                                self.refit_gain();
+                            }
                         });
                         ui.end_row();
 
                         ui.label("Scale bar");
-                        ui.add_enabled(
-                            self.gain != Gain::AutoChannel,
-                            egui::Checkbox::without_text(&mut self.scale_bar),
-                        )
-                        .on_disabled_hover_text("Each channel has its own scale");
+                        ui.checkbox(&mut self.scale_bar, "");
                         ui.end_row();
 
                         ui.label("Colour");
@@ -1127,6 +1143,12 @@ impl egui_wgpu::CallbackTrait for TraceCallback {
     ) {
         self.0.draw(render_pass);
     }
+}
+
+/// A gain typed by the user, if valid: `2`, `0.5`, `0,25`, `1e-3`.
+fn parse_factor(text: &str) -> Option<f32> {
+    let g: f32 = text.trim().replace(',', ".").parse().ok()?;
+    (g.is_finite() && (GAIN_LIMITS.0..=GAIN_LIMITS.1).contains(&g)).then_some(g)
 }
 
 /// A usable scale: finite and positive, else 1.
@@ -1227,23 +1249,41 @@ mod tests {
     }
 
     #[test]
-    fn gain_keys_switch_to_fixed() {
+    fn gain_multiplies_the_amplitude_and_ignores_the_spacing() {
         let mut t = TimeSeriesTile::new(1);
-        t.tile_scale = 8.0;
+        t.base = 0.5; // as the first fit would set it: 0.5 pt per unit
+        assert_eq!(t.points_per_unit(), 0.5);
         t.change_gain(2.0);
-        assert_eq!(t.gain, Gain::Fixed);
         assert_eq!(
-            t.fixed_scale, 4.0,
-            "twice the gain: half the units per lane"
+            t.points_per_unit(),
+            1.0,
+            "twice the gain, twice the amplitude"
         );
-        t.change_gain(0.5);
-        assert_eq!(t.fixed_scale, 8.0);
+        // The channel spacing is not part of the amplitude.
+        t.stack = Stack::Px(100.0);
+        t.last_lane_h = 100.0;
+        assert_eq!(t.points_per_unit(), 1.0);
+        t.change_gain(1e12);
+        assert_eq!(t.gain, GAIN_LIMITS.1, "clamped");
+        t.refit_gain();
+        assert!(
+            t.base.is_nan() && t.gain == 1.0,
+            "\"auto\": fit again, at 1×"
+        );
+    }
 
-        // Choosing "fixed" starts from the automatic scale.
-        let mut t = TimeSeriesTile::new(1);
-        t.tile_scale = 3.0;
-        t.set_gain(Gain::AutoChannel);
-        t.set_gain(Gain::Fixed);
-        assert_eq!(t.fixed_scale, 3.0);
+    #[test]
+    fn gain_field_accepts_any_positive_factor() {
+        assert_eq!(parse_factor("2"), Some(2.0));
+        assert_eq!(parse_factor(" 0,25 "), Some(0.25));
+        assert_eq!(parse_factor("1e-3"), Some(1e-3));
+        assert_eq!(
+            parse_factor("5000"),
+            Some(5000.0),
+            "beyond the slider is fine"
+        );
+        for bad in ["", "0", "-2", "x", "inf", "1e9"] {
+            assert_eq!(parse_factor(bad), None, "{bad:?}");
+        }
     }
 }
