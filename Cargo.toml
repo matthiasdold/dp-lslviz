@@ -2,11 +2,48 @@
 resolver = "3"
 # `cargo new crates/<name>` (or tools/<name>) adds new crates here automatically
 # and makes them inherit `[workspace.package]` and `[workspace.lints]`.
-members = []
+members = [
+    "crates/lslviz-core",
+    "crates/lslviz-dsp",
+    "crates/lslviz-xdf",
+    "crates/lslviz-lsl",
+    "crates/lslviz-app",
+    "crates/lslviz-testutil",
+    "crates/lslviz-log",
+    "tools/synth-outlet",
+    "tools/xdf-inspect",
+    "tools/ingest-bench",
+    "tools/fetch-liblsl",
+]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+publish = false # an application, never meant for crates.io
+
+# Every dependency, internal or external, is declared once here, and member
+# crates refer to it with `<name>.workspace = true`. That gives one version
+# and one path for the whole workspace. Cargo warns about entries nobody uses,
+# so each one is added when the first crate needs it, for example:
+#   lslviz-core = { path = "crates/lslviz-core" }
+[workspace.dependencies]
+lslviz-core = { path = "crates/lslviz-core" }
+lslviz-testutil = { path = "crates/lslviz-testutil" }
+lslviz-lsl = { path = "crates/lslviz-lsl" }
+lslviz-xdf = { path = "crates/lslviz-xdf" }
+lslviz-log = { path = "crates/lslviz-log" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+# GUI. Default features minus what costs footprint without helping us:
+# - accesskit: screen-reader bridge; on Linux a D-Bus client with its own
+#   async runtime thread (dozens of crates). Re-enable when we do accessibility.
+# - system_fonts: loads OS fonts at start; egui's bundled fonts are enough.
+# - links (opens URLs in a browser), web_screen_reader (web builds only).
+# `wgpu` keeps every wgpu backend: Vulkan, GL (software fallback), DX12, Metal.
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11", "clipboard"] }
+libloading = "0.8"
+log = "0.4"
+thiserror = "2"
 
 # ---------------------------------------------------------------------------
 # Lints: every member crate opts in with `[lints] workspace = true`
@@ -36,7 +73,7 @@ debug = "line-tables-only" # profilers (Tracy, perf, VTune) can map hot spots to
 [profile.dev]
 opt-level = 1
 
-# Dependencies (wgpu, egui, liblsl, …): fully optimised even in debug builds.
+# Dependencies (wgpu, egui, …): fully optimised even in debug builds.
 # They are compiled once and cached, so this costs nothing on rebuilds.
 [profile.dev.package."*"]
 opt-level = 3

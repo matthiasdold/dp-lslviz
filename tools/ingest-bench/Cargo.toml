@@ -1,0 +1,14 @@
+[package]
+name = "ingest-bench"
+description = "Benchmarks the sample store (ingest + pyramid + column queries) with real XDF data"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+lslviz-core.workspace = true
+lslviz-xdf.workspace = true
+
+[lints]
+workspace = true

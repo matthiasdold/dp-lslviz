@@ -1,0 +1,13 @@
+[package]
+name = "xdf-inspect"
+description = "Lists the streams of an XDF file and measures index and decode speed"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+lslviz-xdf.workspace = true
+
+[lints]
+workspace = true

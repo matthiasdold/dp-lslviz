@@ -1,0 +1,13 @@
+[package]
+name = "lslviz-log"
+description = "Logging backend for the dp-lslviz binaries: Python-style levels, stderr and Python's TCP logging protocol"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,7 @@
+# Project-wide cargo settings (checked into git).
+
+[alias]
+# `cargo fetch-liblsl`: download the pinned official liblsl release, verify its
+# SHA-256 and copy the library into target/debug and target/release, next to
+# our executables. Run once per machine (and in CI).
+fetch-liblsl = "run -q -p fetch-liblsl --"

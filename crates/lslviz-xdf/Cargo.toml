@@ -1,0 +1,12 @@
+[package]
+name = "lslviz-xdf"
+description = "XDF file parsing, chunk index and clock synchronisation"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true

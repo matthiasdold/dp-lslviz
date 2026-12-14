@@ -1,0 +1,17 @@
+[package]
+name = "lslviz-lsl"
+description = "The only crate that talks to liblsl: safe wrapper over the C API"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+libloading.workspace = true
+log.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+lslviz-testutil.workspace = true
+
+[lints]
+workspace = true

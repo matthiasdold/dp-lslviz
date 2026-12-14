@@ -1,0 +1,25 @@
+[package]
+name = "lslviz-app"
+description = "The dp-lslviz desktop application"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dp-lslviz"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+log.workspace = true
+lslviz-log.workspace = true
+lslviz-core.workspace = true
+lslviz-lsl.workspace = true
+eframe.workspace = true
+
+[dev-dependencies]
+lslviz-testutil.workspace = true
+
+[lints]
+workspace = true

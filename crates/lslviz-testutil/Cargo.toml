@@ -1,0 +1,11 @@
+[package]
+name = "lslviz-testutil"
+description = "Test helpers: a counting allocator for no-allocation tests (dev-dependency only)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

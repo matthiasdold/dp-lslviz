@@ -1,0 +1,16 @@
+[package]
+name = "synth-outlet"
+description = "Synthetic LSL test streams for stress tests and demos"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+log.workspace = true
+lslviz-log.workspace = true
+lslviz-lsl.workspace = true
+
+[lints]
+workspace = true

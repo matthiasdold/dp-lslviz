@@ -1,0 +1,12 @@
+[package]
+name = "fetch-liblsl"
+description = "Downloads the pinned official liblsl release, verifies it and puts it next to our executables"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+
+[lints]
+workspace = true

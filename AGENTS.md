@@ -6,16 +6,58 @@ It must run on Linux, Windows and macOS. Recording and analysis are out of scope
 ## Context
 - **The maintainer is learning Rust** and knows Python well. See "Code style" below.
 - Design docs live in `docs/`: `01 Brainstorm.md` now, `02 Architecture.md` once it is
-  written. `docs/` is a symlink to the maintainer's notes and may be missing in a clone.
-  If it is missing, ask for the docs; don't guess.
+  written. `docs/` is a symlink to the maintainer's **private** notes. It is not in git
+  and is missing in any clone. If you need it and it's missing, ask; don't guess. Never
+  copy content from `docs/` into tracked files without being asked.
 - If a task would break a rule in this file, stop and say so. Don't work around the rule.
 
 ## Targets (acceptance criteria)
 - Sustain 100 ch @ 22 kHz float32 with zero dropped samples, plus slower streams at the
   same time (for example 64 ch @ 1 kHz and a marker stream). Each stream has its own rate.
-- Up to 20 s of live history per stream. For the 22 kHz stream that is about 176 MB raw.
+- Up to 20 s of live history per stream, in two planes: raw and filtered. For the
+  22 kHz stream that is about 176 MB of samples per plane.
 - Render at the display refresh rate. The UI thread may spend at most about 4 ms of CPU per frame.
 - Use the GPU when one is present. Still work with no GPU, through a software adapter.
+- Light footprint: see the next section. It ranks above smoothness. If the two
+  conflict, drop frames, never samples and never the recording software's CPU time.
+
+## Light footprint (we run next to recording software)
+The viewer usually runs on the same machine as amplifier drivers and recording
+software (for example LabRecorder). Starving them can lose data that can't be recorded
+again. CPU time, memory, wakeups and GPU time are budgets, just like fps.
+
+These are initial targets at the main stress load (see Verification), refined in the
+architecture doc:
+- **Ingest + DSP:** ≤ 10 % of one core for the 22 kHz stream, i.e. ≤ 45 ns (≈ 130 cycles at 3 GHz) per channel value (100 ch × 22 kHz = 2.2 M values/s).
+- **Whole process with a GPU:** ≤ 25 % of one core on average, including UI, render
+  and spectra.
+- **Memory:** ≤ 560 MB resident at maximum settings (2 planes × (≈ 176 MB ring + 30 MB
+  pyramid) + liblsl buffers + UI/GPU), ≤ 350 MB with `--raw-history 0`. Measured
+  2026-12-14 with `monitor`: 504 MB and 283 MB. It must be **flat over hours**:
+  no unbounded queues, caches or logs.
+
+Rules:
+- **Idle is close to zero CPU.** No busy-waiting and no spin loops.
+  - Threads block: LSL pulls with a timeout, file reads.
+  - Consumers of SPSC queues wake at their own pace (per frame; 10–20 Hz for spectra)
+    or are woken (`unpark`) by the producer.
+- **Redraw only when something changed** (new data in view, user input).
+  - Minimized or hidden window: stop rendering and spectral work entirely; ingest
+    continues.
+  - Frame rate capped, configurable. Default 60 fps even on high-refresh displays,
+    30 fps on a software adapter.
+- **Never raise thread or process priority.**
+  - Background work (spectra, discovery, file indexing) runs at below-normal priority
+    where the OS allows, in `cfg`-gated modules.
+  - Thread pools are capped and never use every core by default.
+- **GPU:** request `PowerPreference::LowPower` by default. An integrated GPU easily
+  handles about 0.5 M vertices per frame. The high-performance adapter is opt-in (`WGPU_POWER_PREF=high`; egui's own default is high).
+- **LSL:** set an inlet's `max_buflen` explicitly to a few seconds. We never need
+  liblsl's default of minutes of buffering.
+- **No disk I/O while running live**, except config and opt-in logs. Default log
+  level is quiet: nothing per chunk or per frame.
+- **Measure the footprint.** Telemetry shows the process's own CPU % and resident
+  memory, and every stress-test report includes both next to fps and dropped samples.
 
 ## Architecture invariants
 - No async runtimes (`tokio`, `async-std`) on the ingest, DSP or render paths. Use
@@ -25,12 +67,26 @@ It must run on Linux, Windows and macOS. Recording and analysis are out of scope
   - For history that several readers use (scrollback, several views, PSD/TFR), use
     single-writer ring buffers that publish progress through an atomic counter. Readers
     never block the writer.
-- Touch each sample once, at ingest: convert to `f32`, apply CAR and filters (on the
-  interleaved data), de-interleave into channel-major storage, update the min/max pyramid.
+- Touch each sample once, at ingest: convert to `f32`, store it in the raw plane, apply
+  CAR and filters (on the interleaved data), de-interleave into channel-major storage,
+  update the min/max pyramids. (The one exception is re-filtering after a filter change,
+  below.)
 - Data flow:
-  - Main path: `ingest (LSL)` → `dsp` → `store (ring + LOD pyramid)` → `query (min/max columns)` → `render`.
-  - XDF playback is re-published as LSL streams and enters through `ingest`.
-  - PSD and TFR views read from `store`.
+  - Main path: `ingest (LSL)` → `dsp` → `store (raw + filtered planes, each ring + LOD pyramid)` → `query (min/max columns)` → `render`.
+  - XDF playback is re-published as LSL streams and enters through `ingest`. When
+    playback pauses, the live view keeps scrolling.
+  - PSD and TFR: the spectral thread reads the selected channels of the raw or the
+    filtered plane, like any other reader. No copy on the ingest thread, no extra queue.
+- **Two planes per stream** (`lslviz_core::Planes`): raw (as received, as `f32`) and
+  filtered. Sample indices are the same in both, so a tile's raw/filtered toggle just
+  reads the other plane.
+  - The raw history is a per-machine setting (`--raw-history`, default = the filtered
+    history; 0 = no raw plane, so readers get the filtered one).
+  - Filter and CAR changes **re-filter the history from the raw plane** (M9). The ingest
+    thread stays the only writer of both planes: it advances a rebuild cursor by at most
+    ~2 ms per chunk. Without a raw plane, changes apply to new data only.
+  - Never add a third full-rate copy for plotting: the pyramid and the per-tile column
+    cache do that job.
 - The UI thread never blocks: no I/O, no liblsl calls, no waiting on other threads.
 - Time is `f64` on the CPU. Never send absolute timestamps to the GPU; send only small
   values relative to the view. Regular-rate streams keep timestamps per chunk (anchors),
@@ -46,16 +102,38 @@ frame by design.
   - These don't: `Vec::new()`, `Arc::clone`.
 - Back every hot-path function with a test that runs it under `assert_no_alloc` (or a
   counting allocator). A hot-path function without such a test is not finished.
+  Currently: `lslviz_testutil::assert_no_alloc`, installed per test binary with
+  `#[cfg(test)] #[global_allocator]`.
 - Store signal data channel-major: one contiguous `f32` slice per channel. Never
   `Vec<Vec<f32>>`, and never a struct per sample.
 - Always use min/max bucket decimation before data reaches the renderer. Never keep
   every Nth sample.
-- Prefer safe iterators and `chunks_exact` over manual indexing, so the compiler can remove
-  bounds checks.
-- `unsafe` is allowed in only two places:
+- Prefer safe iterators and `as_chunks::<N>()` / `chunks_exact` over manual indexing, so
+  the compiler can remove bounds checks (`as_chunks` yields `[T; N]` arrays and measured
+  2.2× faster than `chunks_exact` + `try_into` in the XDF decoder).
+- `unsafe` is allowed in only three places:
   - The liblsl FFI crate. Every block needs a `// SAFETY:` comment.
+  - `lslviz-testutil` (dev-dependency only): the counting allocator, because implementing
+    `GlobalAlloc` is `unsafe` by definition.
   - Elsewhere, only if a benchmark shows a gain above 15 %. The crate must then opt out
-    with `#![allow(unsafe_code)]` and a comment explaining why.
+    with `#![allow(unsafe_code)]` and a comment explaining why. (Measured: an `UnsafeCell`
+    ring would gain nothing over `AtomicU32`; see `tools/ingest-bench`.)
+
+## Logging
+- Libraries log through the `log` facade only (`log::debug!` … `log::error!`) and never
+  install a backend. The binaries install `lslviz-log` first thing in `main`
+  (`let _log = args.log.init();`, keep the guard alive) and flatten its `LogArgs` into
+  their clap options: `--log-level`, `--log-tcp[=HOST:PORT]`, `--log-tcp-level`.
+- Levels are Python's: DEBUG 10, INFO 20, WARNING 30 (`warn!`), ERROR 40, CRITICAL 50
+  (`lslviz_log::critical!`, binaries only: "cannot continue"). Default: WARNING.
+- `--log-tcp` sends records in Python's `logging.handlers.SocketHandler` format
+  (default `localhost:9020`). Logging threads only queue (bounded, drops when full);
+  one background thread owns the socket. Test receiver: `tools/log_receiver.py`.
+- Log state changes only (stream lost/recovered, samples missing), never per chunk,
+  per sample or per frame. Program output (tables, status lines) goes to stdout with
+  `println!`; diagnostics go to the logger (stderr).
+- A fatal error in `main` is logged as CRITICAL and returns `ExitCode::FAILURE`
+  (not `std::process::exit`, which would skip flushing the TCP queue).
 
 ## Rendering
 - Must work on wgpu's fallback or software adapters (lavapipe/llvmpipe, WARP) and on its
@@ -69,9 +147,21 @@ frame by design.
 ## Cross-platform guardrails
 - XDF parsing: always decode explicitly as little-endian (`from_le_bytes`).
 - OS-specific APIs only in `#[cfg(target_os = "...")]` modules, each with a fallback.
-- All liblsl FFI lives in one crate behind a safe API. No other crate uses liblsl types.
-  How liblsl is linked (built from source, or a `.dll`/`.dylib`/`.so` loaded at runtime)
-  is decided in the architecture doc. Don't change it without discussion.
+- All liblsl FFI lives in `lslviz-lsl` behind a safe API. No other crate uses liblsl
+  types.
+- **Decided:** liblsl is **loaded at runtime** from the official prebuilt
+  `.dll`/`.dylib`/`.so` (`libloading`).
+  - Never require CMake or a C++ toolchain. If a native build ever becomes
+    unavoidable, use **meson**, not CMake, and discuss it first.
+  - Release layout: the executable plus the official liblsl library side by side
+    (zip/tar.gz; `.app` with `Contents/Frameworks` on macOS). Windows installs through a
+    scoop bucket whose manifest also downloads the official liblsl release. Don't embed
+    or statically link liblsl.
+  - Loader search order: `settings.yaml` path → executable's folder (macOS:
+    `../Frameworks`) → system search path.
+  - Development: `cargo fetch-liblsl` once per machine. The liblsl version and SHA-256
+    digests are pinned in `tools/fetch-liblsl`; never install an unverified download.
+  - A missing liblsl is a clear error message in the app, not a crash at launch.
 - Use `Path`/`PathBuf` everywhere. Never hardcode path separators.
 - Don't rely on how precisely `sleep` wakes up (Windows' default timer resolution is about
   15.6 ms). Pace playback and republishing against clock deadlines, not fixed sleeps.
@@ -99,8 +189,39 @@ frame by design.
 - Stress tests:
   - Main: synthetic 100 ch @ 22 kHz float32 + 64 ch @ 1 kHz + a marker stream.
   - Secondary: 256 ch @ 2 kHz, which stresses per-channel overhead.
-- Benchmarks exist from milestone M4 on. Before that, state what you would measure.
+- Benchmarks (release builds, real signal from an XDF file given on the command line):
+  - `cargo run --release -p xdf-inspect -- <file.xdf> --decode`: index and decode speed.
+  - `cargo run --release -p ingest-bench -- <file.xdf> [--stream ID] [--channels N]`:
+    store ingest, the `AtomicU32` vs plain-`f32` bound, and column queries.
+  - Criterion benchmarks are added once the crate can be downloaded.
 
 ## Workspace layout
-Planned layout: see `docs/01 Brainstorm.md` §6. Update this section whenever a crate is
-added.
+Update this section whenever a crate is added.
+
+| Crate | Kind | Role | May depend on |
+|---|---|---|---|
+| `crates/lslviz-core` | lib | ring, pyramid, raw/filtered planes, column query, time mapping | nothing (pure Rust) |
+| `crates/lslviz-dsp` | lib | biquads, comb notch, CAR, PSD/STFT on `f32` slices | nothing (pure Rust) |
+| `crates/lslviz-xdf` | lib | XDF parsing, chunk index, clock sync | no liblsl, no GUI |
+| `crates/lslviz-lsl` | lib | the only liblsl user (FFI, `unsafe` allowed) | `log` |
+| `crates/lslviz-app` | bin `dp-lslviz` | eframe app: wires threads and crates together | all libs |
+| `crates/lslviz-log` | lib (binaries only) | logging backend: Python levels, stderr, Python TCP log protocol, `LogArgs` | `log`, `clap` |
+| `crates/lslviz-testutil` | lib, **dev-only** | counting allocator for no-allocation tests (`unsafe` allowed) | nothing |
+| `tools/synth-outlet` | bin | synthetic stress-test streams | `lslviz-lsl`, `lslviz-log` |
+| `tools/xdf-inspect` | bin | lists XDF streams; index/decode benchmark | `lslviz-xdf` |
+| `tools/ingest-bench` | bin | store ingest + query benchmark on real XDF data | `lslviz-core`, `lslviz-xdf` |
+| `tools/log_receiver.py` | script | prints TCP log records (Python stdlib only) | — |
+| `tools/fetch-liblsl` | bin (`cargo fetch-liblsl`) | downloads the pinned official liblsl, verifies SHA-256, copies it to `target/{debug,release}` | nothing (uses system `curl`/`tar`) |
+
+Planned, added when their milestone starts: `lslviz-render` (wgpu, M6) and
+`lslviz-replay` (XDF → LSL outlets, M8) plus `tools/xdf-replay`.
+
+- Library crates hold the logic and the tests. Binaries stay thin.
+- Declare every dependency once in `[workspace.dependencies]`; members use
+  `<name>.workspace = true`.
+- Cargo warns about unused dependencies, so add each one when it is first needed.
+
+## Repository rules
+- Never commit `.xdf` or `.xdfz` files to `main`, not even with `git add -f`. Small
+  CI fixtures may only go on a `develop` branch. Prefer test data generated in code.
+- Commit or push only when the maintainer asks.

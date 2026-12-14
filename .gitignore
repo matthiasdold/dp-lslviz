@@ -15,6 +15,10 @@ flamegraph.svg
 *.profraw
 *.profdata
 
+# ---- Python (tools/*.py) ---------------------------------------------------
+__pycache__/
+*.py[cod]
+
 # ---- Data -------------------------------------------------------------------
 # Recordings can be many GB and must not end up in git.
 # Ignored in every folder, at any depth, with no exceptions on `main`.
@@ -22,7 +26,7 @@ flamegraph.svg
 **/*.xdf
 **/*.xdfz
 # Sidecar LOD caches written next to XDF files (the name may still change)
-*.lslviz-cache
+*.dp-lslviz-cache
 
 # ---- Editors and IDEs --------------------------------------------------------
 .idea/
@@ -42,3 +46,6 @@ desktop.ini
 .env
 .env.*
 .claude/settings.local.json
+
+# Logs (e.g. `... | tee monitor.log` to share test runs)
+*.log
