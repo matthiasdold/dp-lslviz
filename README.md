@@ -2,6 +2,10 @@
 
 A fast, light viewer for live [Lab Streaming Layer (LSL)](https://labstreaminglayer.org) streams and XDF recordings, written in Rust. It runs on Windows, Linux and macOS.
 
+![The dp-lslviz window: time series of live LSL streams, with PSD and time-frequency tiles](docs/assets/screenshot.png)
+
+▶ **[Watch the demo](https://matthiasdold.github.io/dp-lslviz/#demo)** (2 min, plays in the browser), or [download it](docs/assets/example.mp4) (MP4, 4.4 MB).
+
 - **Many channels at high rates:** built for 100 channels at 22 kHz plus slower streams at the same time, with no dropped samples.
 - **Light footprint:** CPU, memory and GPU use are kept low, so it can run on the same PC as the amplifier software and LabRecorder. The status bar shows the viewer's own CPU and memory use. Background work (spectra, stream discovery) runs at lower priority.
 - **Time series** with 20 s of history per stream, scroll or sweep, gain and stacking per tile, and markers drawn in every tile.

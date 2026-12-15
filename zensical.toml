@@ -64,6 +64,8 @@ toggle.name = "Switch to light mode"
 [project.markdown_extensions]
 toc = { permalink = true }
 tables = {}
+attr_list = {}             # { .md-button } and other attributes after an element
+md_in_html = {}            # Markdown inside HTML blocks
 admonition = {}            # !!! note / !!! warning boxes
 pymdownx.details = {}      # ??? collapsible boxes
 # Fenced code blocks, and ```mermaid blocks drawn as diagrams.
