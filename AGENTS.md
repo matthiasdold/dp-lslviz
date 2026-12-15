@@ -169,6 +169,11 @@ frame by design.
     (zip/tar.gz; `.app` with `Contents/Frameworks` on macOS). Windows installs through a
     scoop bucket whose manifest also downloads the official liblsl release. Don't embed
     or statically link liblsl.
+  - Releases: `.github/workflows/release.yml` on a `vX.Y.Z` tag builds a draft release
+    (`--profile dist`); publishing it updates `bucket/dp-lslviz.json` (`scoop.yml`).
+    Windows archives carry Microsoft's VC++ runtime DLLs next to `lsl.dll` (app-local,
+    no admin rights needed); our own executables link the CRT statically
+    (`.cargo/config.toml`). Steps: CONTRIBUTING.md "Making a release".
   - Loader search order: `settings.yaml` path → executable's folder (macOS:
     `../Frameworks`) → system search path.
   - Development: `cargo fetch-liblsl` once per machine. The liblsl version and SHA-256
@@ -227,6 +232,7 @@ Update this section whenever a crate is added.
 | `tools/xdf-replay` | bin | republishes an XDF file headless (`--speed`, `--loop`, `--streams`) | `lslviz-replay`, `lslviz-lsl`, `lslviz-log` |
 | `tools/ingest-bench` | bin | store ingest + query benchmark on real XDF data | `lslviz-core`, `lslviz-xdf` |
 | `tools/log_receiver.py` | script | prints TCP log records (Python stdlib only) | — |
+| `tools/release/*.py` | scripts | release helpers for `release.yml`/`scoop.yml`: tag check + notes, third-party license collection, Scoop manifest (Python stdlib only) | — |
 | `tools/fetch-liblsl` | bin (`cargo fetch-liblsl`) | downloads the pinned official liblsl, verifies SHA-256, copies it to `target/{debug,release}` | nothing (uses system `curl`/`tar`) |
 
 - Library crates hold the logic and the tests. Binaries stay thin.

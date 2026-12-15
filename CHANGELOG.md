@@ -20,3 +20,4 @@ First public version, in preparation (0.1.0).
 - Terminal commands `list` and `monitor`.
 - Own CPU and memory use in the status bar and in `monitor`, on Windows, Linux and macOS. Background threads (spectra, discovery, file saving) run at lower priority.
 - On Windows, `dp-lslviz.exe` is a GUI program (no console window) and `dp-lslviz-cli.exe` is its console twin.
+- Release archives for Windows (zip, with liblsl and the Visual C++ runtime; no admin rights needed), Linux (tar.gz, glibc 2.35+) and macOS (universal `.app`), with `SHA256SUMS`; a Scoop bucket for Windows.

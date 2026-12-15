@@ -27,15 +27,21 @@ Releases are not published yet. Until then, [build from source](#build-from-sour
 1. Download `dp-lslviz-<version>-windows-x86_64.zip` from the [releases](https://github.com/matthiasdold/dp-lslviz/releases) and unzip it anywhere. Admin rights aren't needed.
 2. Start `dp-lslviz.exe`.
    - **SmartScreen** may show "Windows protected your PC" because the program isn't signed yet. Click *More info* → *Run anyway*.
-   - If the app reports that liblsl could not be loaded and mentions `VCRUNTIME140_1.dll`, install the current [Microsoft Visual C++ Redistributable (x64)](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
+   - The zip includes liblsl and the Microsoft Visual C++ runtime it needs. Keep the files together.
    - When you start an XDF playback, the Windows firewall may ask for network access. Allow it on private networks.
-3. `dp-lslviz-cli.exe` is the same program for the terminal: `dp-lslviz-cli list`, `dp-lslviz-cli monitor`, `--help`.
+3. `dp-lslviz-cli.exe` is the same program for the terminal: `dp-lslviz-cli list`, `dp-lslviz-cli monitor`, `--help`. `xdf-replay.exe` republishes an XDF file without a window.
 
-A [Scoop](https://scoop.sh) bucket will follow with the first release.
+Or with [Scoop](https://scoop.sh), also without admin rights, with updates through `scoop update`:
+
+```powershell
+scoop bucket add dp-lslviz https://github.com/matthiasdold/dp-lslviz
+scoop install dp-lslviz/dp-lslviz
+```
 
 ### Linux and macOS
 
-Release archives will follow. Until then, build from source.
+- **Linux:** `dp-lslviz-<version>-linux-x86_64.tar.gz`, for glibc 2.35+ (Ubuntu 22.04 and newer). Unpack it and start `./dp-lslviz`.
+- **macOS:** `dp-lslviz-<version>-macos-universal.zip` holds `dp-lslviz.app` (Apple silicon and Intel, macOS 11+). It isn't notarized yet: on the first start, allow it under System Settings → Privacy & Security → *Open Anyway*.
 
 ## Use
 

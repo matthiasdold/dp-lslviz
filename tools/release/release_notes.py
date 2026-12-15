@@ -15,13 +15,18 @@ only; run from the repository root.
 
 import re
 import sys
-import tomllib
 from pathlib import Path
 
 
 def workspace_version() -> str:
-    with open("Cargo.toml", "rb") as f:
-        return tomllib.load(f)["workspace"]["package"]["version"]
+    # A plain pattern instead of tomllib: Ubuntu 22.04's Python 3.10 has no
+    # TOML reader. The version is the `version = "…"` line of [workspace.package].
+    text = Path("Cargo.toml").read_text(encoding="utf-8")
+    section = re.search(r"^\[workspace\.package\]\n(.*?)(?=^\[)", text, re.M | re.S)
+    m = section and re.search(r'^version\s*=\s*"([^"]+)"', section.group(1), re.M)
+    if not m:
+        sys.exit("no version in [workspace.package] of Cargo.toml")
+    return m.group(1)
 
 
 def changelog_section(version: str) -> str | None:
