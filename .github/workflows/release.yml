@@ -1,0 +1,210 @@
+# Builds the release archives when a version tag is pushed, and collects them
+# in a DRAFT GitHub release. Check the draft (Windows smoke test, see
+# CONTRIBUTING.md "Making a release"), then publish it by hand; publishing
+# updates the Scoop manifest (scoop.yml).
+#
+#   git tag v0.1.0 && git push origin v0.1.0         a release
+#   git tag v0.1.0-rc.1 && git push origin v0.1.0-rc.1   a test build (pre-release)
+#
+# Archives (AGENTS.md: our executables next to the official, unmodified liblsl):
+#   dp-lslviz-<v>-windows-x86_64.zip        dp-lslviz.exe, dp-lslviz-cli.exe,
+#                                           xdf-replay.exe, lsl.dll, Microsoft's
+#                                           Visual C++ runtime DLLs, licenses
+#   dp-lslviz-<v>-windows-x86_64-nolsl.zip  the same without lsl.dll (for Scoop,
+#                                           which fetches liblsl from its release)
+#   dp-lslviz-<v>-linux-x86_64.tar.gz       glibc 2.35+ (built on Ubuntu 22.04)
+#   dp-lslviz-<v>-macos-universal.zip       dp-lslviz.app, Apple silicon + Intel
+#   SHA256SUMS
+#
+# The jobs pass files through the draft release itself (`gh release upload`),
+# so no artifact actions are needed.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # create the draft release and upload to it
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.ref_name }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  draft:
+    name: draft release
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      # Fails if the tag doesn't match Cargo.toml, or a real release has no
+      # CHANGELOG.md section.
+      - name: Check the tag, write the release notes
+        run: python3 tools/release/release_notes.py "$TAG" > notes.md
+      - id: version
+        name: Version without the "v"
+        run: echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Create the draft release
+        run: |
+          prerelease=""
+          case "$TAG" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$TAG" --draft $prerelease --verify-tag \
+            --title "dp-lslviz ${TAG#v}" --notes-file notes.md
+
+  windows:
+    needs: draft
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.draft.outputs.version }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # Static C runtime for our executables comes from .cargo/config.toml.
+      - name: Build
+        run: cargo build --locked --profile dist -p lslviz-app -p xdf-replay --bin dp-lslviz --bin dp-lslviz-cli --bin xdf-replay
+      - name: Fetch the pinned official liblsl (SHA-256 checked)
+        run: cargo fetch-liblsl
+      - name: Assemble the folder
+        run: |
+          $out = "dist\pkg"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          foreach ($exe in "dp-lslviz.exe", "dp-lslviz-cli.exe", "xdf-replay.exe") {
+            Copy-Item "target\dist\$exe" $out
+          }
+          Copy-Item target\release\lsl.dll $out
+
+          # Microsoft's Visual C++ runtime, which lsl.dll needs, from the
+          # newest MSVC redistributable folder of the runner's Visual Studio
+          # (app-local deployment: works without admin rights).
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory |
+            Where-Object { $_.FullName -match '\\MSVC\\(\d+\.\d+\.\d+)\\x64\\' } |
+            Sort-Object { [version]($_.FullName -replace '.*\\MSVC\\(\d+\.\d+\.\d+)\\.*', '$1') } -Descending |
+            Select-Object -First 1
+          if (-not $crt) { throw "no MSVC x64 CRT redistributable folder found under $vs" }
+          Write-Host "Visual C++ runtime from $($crt.FullName)"
+          foreach ($dll in "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll") {
+            Copy-Item "$($crt.FullName)\$dll" $out -ErrorAction Stop
+            Write-Host "  $dll $((Get-Item "$out\$dll").VersionInfo.FileVersion)"
+          }
+
+          Copy-Item packaging\README.txt $out
+          Copy-Item LICENSE "$out\LICENSE.txt"
+          Copy-Item packaging\licenses\LICENSE-liblsl.txt $out
+          Copy-Item packaging\licenses\MSVC-RUNTIME.txt $out
+          python tools/release/third_party_licenses.py --target x86_64-pc-windows-msvc `
+            --root lslviz-app --root xdf-replay --output "$out\THIRD-PARTY-LICENSES.txt"
+          Get-ChildItem $out | Format-Table Name, Length
+      - name: Smoke test
+        run: |
+          dist\pkg\dp-lslviz-cli.exe --version
+          dist\pkg\xdf-replay.exe --version
+      - name: Zip and upload
+        run: |
+          $name = "dp-lslviz-$env:VERSION-windows-x86_64"
+          Compress-Archive -Path dist\pkg\* -DestinationPath "dist\$name.zip"
+          Remove-Item dist\pkg\lsl.dll
+          Compress-Archive -Path dist\pkg\* -DestinationPath "dist\$name-nolsl.zip"
+          gh release upload $env:TAG "dist\$name.zip" "dist\$name-nolsl.zip" --clobber
+
+  linux:
+    needs: draft
+    # Ubuntu 22.04 on purpose: glibc 2.35 is the oldest our archive supports,
+    # matching the pinned liblsl "jammy" build.
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.draft.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - name: Build
+        run: cargo build --locked --profile dist -p lslviz-app -p xdf-replay --bin dp-lslviz --bin xdf-replay
+      - name: Fetch the pinned official liblsl (SHA-256 checked)
+        run: cargo fetch-liblsl
+      - name: Assemble, test and upload
+        run: |
+          name="dp-lslviz-$VERSION-linux-x86_64"
+          out="dist/$name"
+          mkdir -p "$out"
+          cp target/dist/dp-lslviz target/dist/xdf-replay target/release/liblsl.so "$out/"
+          cp packaging/README.txt "$out/"
+          cp LICENSE "$out/LICENSE.txt"
+          cp packaging/licenses/LICENSE-liblsl.txt "$out/"
+          python3 tools/release/third_party_licenses.py --target x86_64-unknown-linux-gnu \
+            --root lslviz-app --root xdf-replay --output "$out/THIRD-PARTY-LICENSES.txt"
+          "$out/dp-lslviz" --version
+          "$out/xdf-replay" --version
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          gh release upload "$TAG" "dist/$name.tar.gz" --clobber
+
+  macos:
+    needs: draft
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.draft.outputs.version }}
+      # Oldest macOS the executables run on (also in packaging/macos/Info.plist).
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Build for Apple silicon and Intel
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --locked --profile dist --target "$t" -p lslviz-app -p xdf-replay --bin dp-lslviz --bin xdf-replay
+          done
+      - name: Fetch the pinned official liblsl (universal, SHA-256 checked)
+        run: cargo fetch-liblsl
+      - name: Assemble the app bundle
+        run: |
+          name="dp-lslviz-$VERSION-macos-universal"
+          app="dist/$name/dp-lslviz.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
+          # One universal executable from the two builds.
+          for bin in dp-lslviz xdf-replay; do
+            lipo -create -output "$app/Contents/MacOS/$bin" \
+              "target/aarch64-apple-darwin/dist/$bin" "target/x86_64-apple-darwin/dist/$bin"
+          done
+          # The loader in lslviz-lsl looks in ../Frameworks next to the executable.
+          cp target/release/liblsl.dylib "$app/Contents/Frameworks/"
+          lipo -info "$app/Contents/MacOS/dp-lslviz" "$app/Contents/Frameworks/liblsl.dylib"
+          sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+          # Ad-hoc signature (no developer certificate): required for Apple
+          # silicon. Inner code first, then the bundle.
+          codesign --force --sign - "$app/Contents/Frameworks/liblsl.dylib"
+          codesign --force --sign - "$app/Contents/MacOS/xdf-replay"
+          codesign --force --sign - "$app"
+          codesign --verify --strict --verbose=2 "$app"
+          cp packaging/README.txt "dist/$name/"
+          cp LICENSE "dist/$name/LICENSE.txt"
+          cp packaging/licenses/LICENSE-liblsl.txt "dist/$name/"
+          python3 tools/release/third_party_licenses.py --target aarch64-apple-darwin \
+            --root lslviz-app --root xdf-replay --output "dist/$name/THIRD-PARTY-LICENSES.txt"
+          "$app/Contents/MacOS/dp-lslviz" --version
+          "$app/Contents/MacOS/xdf-replay" --version
+          # ditto keeps the bundle's structure and signatures intact.
+          ditto -c -k --keepParent "dist/$name" "dist/$name.zip"
+          gh release upload "$TAG" "dist/$name.zip" --clobber
+
+  checksums:
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: SHA256SUMS over all archives
+        run: |
+          mkdir assets && cd assets
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "dp-lslviz-*"
+          sha256sum dp-lslviz-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber

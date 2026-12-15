@@ -1,0 +1,21 @@
+Microsoft Visual C++ runtime
+============================
+
+The Windows archive contains these files from Microsoft's Visual C++
+Redistributable (Visual Studio 2015-2022, x64):
+
+  msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll
+
+liblsl (lsl.dll) needs them. They are copied unchanged from the Visual Studio
+installation of the build machine and placed next to lsl.dll ("app-local"
+deployment), so dp-lslviz runs on PCs where the runtime is not installed and
+without administrator rights.
+
+They are Microsoft software, redistributed as "Distributable Code" under the
+Visual Studio license terms; they are not covered by dp-lslviz's MIT license.
+
+These copies are not updated by Windows Update. Each dp-lslviz release ships
+the current ones. If the Visual C++ Redistributable is installed system-wide
+(https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist),
+you may delete the three files: Windows then uses the installed, serviced
+runtime.

@@ -1,0 +1,42 @@
+# When a release is published (not a pre-release), writes the Scoop manifest
+# bucket/dp-lslviz.json for it and commits it to main. Users then get it with
+#   scoop bucket add dp-lslviz https://github.com/matthiasdold/dp-lslviz
+#   scoop install dp-lslviz/dp-lslviz        (later: scoop update dp-lslviz)
+name: Scoop manifest
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to write the manifest for (e.g. v0.1.0)
+        required: true
+
+permissions:
+  contents: write # commit the manifest to main
+
+jobs:
+  manifest:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Write bucket/dp-lslviz.json
+        run: |
+          gh release download "$TAG" --pattern SHA256SUMS --dir /tmp/release
+          python3 tools/release/scoop_manifest.py "${TAG#v}" /tmp/release/SHA256SUMS bucket/dp-lslviz.json
+          cat bucket/dp-lslviz.json
+      - name: Commit to main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/dp-lslviz.json
+          if git diff --cached --quiet; then echo "manifest unchanged"; exit 0; fi
+          git commit -m "Scoop manifest for $TAG"
+          git push origin HEAD:main

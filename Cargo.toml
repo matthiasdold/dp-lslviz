@@ -102,6 +102,15 @@ large_types_passed_by_value = "warn"
 lto = "thin"
 debug = "line-tables-only" # profilers (Tracy, perf, VTune) can map hot spots to source lines
 
+# Release archives (.github/workflows/release.yml): the release profile
+# without debug information, and stripped. `release` keeps its line tables
+# for profiling. No extra LTO or codegen-units tuning: only with a benchmark
+# that shows a gain (AGENTS.md).
+[profile.dist]
+inherits = "release"
+debug = false
+strip = true
+
 # Our own code: light optimisation so a 100 ch × 22 kHz stream is usable in
 # debug builds, while staying debuggable.
 [profile.dev]

@@ -5,3 +5,14 @@
 # SHA-256 and copy the library into target/debug and target/release, next to
 # our executables. Run once per machine (and in CI).
 fetch-liblsl = "run -q -p fetch-liblsl --"
+
+# Windows: link the C runtime statically into our executables, so they start
+# without Microsoft's Visual C++ runtime installed. (liblsl's lsl.dll still
+# needs it; the release archives ship those DLLs next to it.) Safe with
+# lsl.dll's own runtime: liblsl memory is only freed by liblsl
+# (`lsl_destroy_string`), never by our side.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
