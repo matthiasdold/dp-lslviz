@@ -295,6 +295,8 @@ pub struct TfrEntry {
     pub log_frequency: bool,
     pub window_s: f64,
     pub hop_s: f64,
+    /// Moving average of the power over this time; 0: off.
+    pub average_s: f64,
     /// Colour scale in dB; missing: fitted to the data.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub db_range: Option<[f32; 2]>,
@@ -313,6 +315,7 @@ impl Default for TfrEntry {
             log_frequency: t.log_f,
             window_s: t.window_s,
             hop_s: t.hop_s,
+            average_s: t.average_s,
             db_range: None,
             colormap: None,
         }
@@ -719,6 +722,7 @@ impl App {
                             log_frequency: t.log_f,
                             window_s: t.window_s,
                             hop_s: t.hop_s,
+                            average_s: t.average_s,
                             db_range: t.db_range.map(|(lo, hi)| [lo, hi]),
                             colormap: t.colormap.map(Into::into),
                         };
@@ -878,6 +882,7 @@ impl App {
                     t.log_f = e.log_frequency;
                     t.window_s = e.window_s;
                     t.hop_s = e.hop_s;
+                    t.average_s = e.average_s.clamp(0.0, 1.0);
                     t.db_range = e.db_range.map(|[lo, hi]| (lo, hi));
                     t.colormap = e.colormap.map(Into::into);
                     Tile::Tfr(t)

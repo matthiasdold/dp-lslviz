@@ -39,6 +39,8 @@ const SEGMENTS_S: [f64; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
 /// STFT windows and hops offered.
 const WINDOWS_S: [f64; 4] = [0.25, 0.5, 1.0, 2.0];
 const HOPS_S: [f64; 4] = [0.01, 0.025, 0.05, 0.1];
+/// TFR averaging choices (0: off).
+const AVERAGES_S: [f64; 5] = [0.0, 0.1, 0.25, 0.5, 1.0];
 /// Highest TFR frequency (UI.md §3.4).
 const TFR_MAX_HZ: f64 = 200.0;
 /// Most texel columns of a TFR ring: wgpu's downlevel limit is 2048.
@@ -956,6 +958,8 @@ pub struct TfrTile {
     pub log_f: bool,
     pub window_s: f64,
     pub hop_s: f64,
+    /// Moving average of the power over this time; 0: off (the default).
+    pub average_s: f64,
     /// Colour scale in dB; `None`: fitted to the data once (and on "Fit").
     pub db_range: Option<(f32, f32)>,
     /// `None`: the global colormap.
@@ -1137,6 +1141,7 @@ impl TfrTile {
             log_f: false,
             window_s: 0.5,
             hop_s: 0.025,
+            average_s: 0.0,
             db_range: None,
             colormap: None,
             pending: None,
@@ -1156,6 +1161,7 @@ impl TfrTile {
                 f_max: TFR_MAX_HZ.min(0.45 * rate),
                 window_s: self.window_s,
                 hop_s: self.hop_s,
+                average_s: self.average_s,
             },
             plane: self.input,
         }
@@ -1713,6 +1719,31 @@ impl TfrTile {
                             })
                             .response
                             .on_hover_text("Time between two columns");
+                        ui.end_row();
+
+                        ui.label("Averaging");
+                        let text = |s: f64| {
+                            if s > 0.0 {
+                                seconds_text(s)
+                            } else {
+                                "off".to_string()
+                            }
+                        };
+                        egui::ComboBox::from_id_salt(("tfr-average", id))
+                            .selected_text(text(self.average_s))
+                            .show_ui(ui, |ui| {
+                                for s in AVERAGES_S {
+                                    ui.selectable_value(&mut self.average_s, s, text(s));
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "Each column shows the mean power of the spectra over this \
+                                 time: less speckle, but time features blur by this much \
+                                 (on top of the window). The columns stay at the middle of \
+                                 their time span, so the picture's right edge moves back by \
+                                 half of it.",
+                            );
                         ui.end_row();
 
                         ui.label("Colour scale");

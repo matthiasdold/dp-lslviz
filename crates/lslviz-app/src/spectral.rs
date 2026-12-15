@@ -55,6 +55,8 @@ const MAX_BATCH: usize = 128;
 /// Most source data one job reads per wake-up, in seconds: bounds the
 /// time a backfill takes per tick (≈ 5 ms for 22 kHz).
 const MAX_STEP_S: f64 = 10.0;
+/// Most spectra one TFR column averages (1 s at the shortest step).
+const MAX_AVERAGE: usize = 100;
 
 /// What a tile wants computed.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,6 +84,8 @@ pub enum Kind {
         f_max: f64,
         window_s: f64,
         hop_s: f64,
+        /// Moving average of the power over this much time (0: off).
+        average_s: f64,
     },
 }
 
@@ -344,6 +348,13 @@ struct Tfr {
     epoch: u32,
     /// The frame being filled.
     current: Option<Frame>,
+    /// Optional averaging: the last `k` spectra (`k` rows of `bins` linear
+    /// power values; empty when `k` is 1), the row written next, and how
+    /// many rows hold a spectrum.
+    k: usize,
+    rows: Vec<f32>,
+    row: usize,
+    rows_filled: usize,
 }
 
 impl Job {
@@ -376,7 +387,12 @@ impl Job {
                 };
                 (State::Psd(psd), channels.len() * plan.bins, 0)
             }
-            Kind::Tfr { channel, f_max, .. } => {
+            Kind::Tfr {
+                channel,
+                f_max,
+                average_s,
+                ..
+            } => {
                 if *channel >= n_ch {
                     return None;
                 }
@@ -384,6 +400,8 @@ impl Job {
                 // and stay well below the new Nyquist frequency.
                 let cutoff = (1.2 * f_max).min(0.4 * plan.rate);
                 let decimator = Decimator::new(rate, plan.factor, cutoff).ok()?;
+                // Columns averaged: the averaging time in steps (1 = off).
+                let k = ((average_s / plan.hop_s()).round().max(1.0) as usize).min(MAX_AVERAGE);
                 // Source block: at most half a frame of columns from one block.
                 let block = (MAX_BATCH / 2 * plan.hop * plan.factor).clamp(256, 16_384);
                 let tfr = Tfr {
@@ -403,6 +421,10 @@ impl Job {
                     column: 0,
                     epoch: 0,
                     current: None,
+                    k,
+                    rows: vec![0.0; if k > 1 { k * plan.bins } else { 0 }],
+                    row: 0,
+                    rows_filled: 0,
                 };
                 (State::Tfr(tfr), MAX_BATCH * plan.bins, MAX_BATCH)
             }
@@ -574,6 +596,8 @@ impl Tfr {
                 self.since = plan.hop;
                 self.start = begin;
                 self.decimated = 0;
+                self.row = 0;
+                self.rows_filled = 0;
                 begin
             }
         };
@@ -635,7 +659,33 @@ impl Tfr {
         self.linear[..older.len()].copy_from_slice(older);
         self.linear[older.len()..].copy_from_slice(newer);
         self.periodogram.density(&self.linear, &mut self.power);
-        let centre = self.start + (self.decimated - plan.n as u64 / 2) * plan.factor as u64;
+        // Averaging: the mean (of the linear power) over the last `k`
+        // spectra, placed at the middle one's time. Rows fill in order
+        // 0, 1, …, so before the ring is full the first `rows_filled` rows
+        // are the valid ones.
+        let mut lag = 0; // decimated samples the column's centre moves back
+        if self.k > 1 {
+            let bins = plan.bins;
+            self.rows[self.row * bins..(self.row + 1) * bins].copy_from_slice(&self.power[..bins]);
+            self.row = (self.row + 1) % self.k;
+            self.rows_filled = (self.rows_filled + 1).min(self.k);
+            let m = self.rows_filled;
+            let mean = &mut self.power[..bins];
+            mean.fill(0.0);
+            for r in self.rows.chunks_exact(bins).take(m) {
+                for (o, &v) in mean.iter_mut().zip(r) {
+                    *o += v;
+                }
+            }
+            let scale = 1.0 / m as f32;
+            for o in mean.iter_mut() {
+                *o *= scale;
+            }
+            lag = ((m - 1) * plan.hop / 2) as u64;
+        }
+        // Every averaged spectrum is a full window, `hop` apart, so the
+        // middle one's centre is never before the first sample.
+        let centre = self.start + (self.decimated - plan.n as u64 / 2 - lag) * plan.factor as u64;
         let t = time.time_at(centre).unwrap_or(f64::NAN);
         // Always room (see `step`); if not, the column is left out and the
         // numbering stays consecutive.
@@ -666,6 +716,9 @@ mod tests {
         time: TimeWriter,
         written: u64,
         rate: f64,
+        /// Amplitude of white noise added to channel 0, and its generator.
+        noise: f32,
+        seed: u64,
     }
 
     impl Fixture {
@@ -676,6 +729,8 @@ mod tests {
                 time: TimeWriter::new(rate),
                 written: 0,
                 rate,
+                noise: 0.0,
+                seed: 1,
             }
         }
 
@@ -685,7 +740,14 @@ mod tests {
             for _ in 0..(seconds * 10.0).round() as usize {
                 for (i, s) in buf.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     let t = (self.written + i as u64) as f64 / self.rate;
-                    s[0] = (2.0 * PI * f0 * t).sin() as f32;
+                    // A small linear congruential generator: uniform in
+                    // [-1, 1), reproducible.
+                    self.seed = self
+                        .seed
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    let u = (self.seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
+                    s[0] = (2.0 * PI * f0 * t).sin() as f32 + self.noise * u;
                     s[1] = 2.0 * (2.0 * PI * f1 * t).sin() as f32;
                 }
                 self.planes.push(&buf, &buf);
@@ -738,6 +800,7 @@ mod tests {
             f_max: 200.0,
             window_s: 0.5,
             hop_s: 0.025,
+            average_s: 0.0,
         };
         let p = Plan::new(&tfr, 22_000.0).expect("regular");
         assert_eq!(p.factor, 27); // 22 kHz → 815 Hz
@@ -789,6 +852,7 @@ mod tests {
             f_max: 200.0,
             window_s: 0.5,
             hop_s: 0.025,
+            average_s: 0.0,
         });
         let plan = handle.plan;
         fx.push(3.0, 50.0, 1.0);
@@ -834,6 +898,67 @@ mod tests {
     }
 
     #[test]
+    fn tfr_averaging_smooths_noise_and_moves_columns_to_their_middle() {
+        // Noise plus a 50 Hz sine at 1 kHz; the same data without and with
+        // 1 s of averaging (40 spectra at 25 ms steps).
+        let rate = 1_000.0;
+        let run = |average_s: f64| {
+            let mut fx = Fixture::new(rate, 10.0);
+            fx.noise = 1.0;
+            let kind = Kind::Tfr {
+                channel: 0,
+                f_max: 200.0,
+                window_s: 0.5,
+                hop_s: 0.025,
+                average_s,
+            };
+            let (mut job, handle) = fx.job(kind);
+            let plan = handle.plan;
+            fx.push(6.0, 50.0, 1.0);
+            job.step();
+            let mut cols: Vec<(f64, Vec<f32>)> = Vec::new();
+            handle.drain(|f| {
+                for (t, c) in f.times.iter().zip(f.values.chunks(plan.bins)) {
+                    cols.push((*t, c.to_vec()));
+                }
+            });
+            // Following new data doesn't allocate, also when averaging.
+            fx.push(0.5, 50.0, 1.0);
+            assert_no_alloc(|| job.step());
+            (plan, fx.written, cols)
+        };
+        let (plan, written, plain) = run(0.0);
+        let (_, _, smooth) = run(1.0);
+        assert_eq!(plain.len(), smooth.len(), "one column per step either way");
+
+        // Spread (in dB) of the noise bins 100–200 Hz over the last 80
+        // columns: averaging makes it much smaller.
+        let spread = |cols: &[(f64, Vec<f32>)]| {
+            let (k0, k1) = ((100.0 / plan.df) as usize, plan.bins);
+            let mut v = Vec::new();
+            for (_, c) in &cols[cols.len() - 80..] {
+                v.extend_from_slice(&c[k0..k1]);
+            }
+            let mean = v.iter().sum::<f32>() / v.len() as f32;
+            (v.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / v.len() as f32).sqrt()
+        };
+        let (a, b) = (spread(&plain), spread(&smooth));
+        assert!(b < 0.5 * a, "spread {a:.2} dB → {b:.2} dB");
+        // The sine stays where it is.
+        let last = &smooth.last().expect("columns").1;
+        assert!((peak(last, plan.df) - 50.0).abs() <= plan.df);
+
+        // Times: the same spacing; the averaged column sits at the middle
+        // of its 40 spectra, (40 − 1) / 2 steps further back.
+        let newest = 100.0 + (written - 1) as f64 / rate;
+        let lag = |cols: &[(f64, Vec<f32>)]| newest - cols.last().expect("columns").0;
+        let shift = lag(&smooth) - lag(&plain);
+        let want = 39.0 / 2.0 * plan.hop_s();
+        assert!((shift - want).abs() < 0.6 * plan.hop_s(), "shift {shift} s");
+        assert!(smooth.windows(2).all(|w| w[1].0 > w[0].0));
+    }
+
+    #[test]
     fn a_lapped_tfr_starts_again_at_the_oldest_data() {
         let mut fx = Fixture::new(1_000.0, 2.0);
         let (mut job, handle) = fx.job(Kind::Tfr {
@@ -841,6 +966,7 @@ mod tests {
             f_max: 100.0,
             window_s: 0.25,
             hop_s: 0.05,
+            average_s: 0.0,
         });
         fx.push(1.0, 1.0, 30.0);
         job.step();

@@ -121,6 +121,7 @@ pub fn run(
                 f_max: 200.0_f64.min(0.45 * s.meta.rate),
                 window_s: 0.5,
                 hop_s: 0.025,
+                average_s: 0.0,
             };
             for kind in [psd, tfr] {
                 let request = Request {
