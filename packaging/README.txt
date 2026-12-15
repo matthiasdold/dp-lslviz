@@ -44,3 +44,6 @@ LICENSE-liblsl.txt          liblsl, the official build (MIT; with pugixml,
                             Boost, Loguru)
 THIRD-PARTY-LICENSES.txt    the Rust crates compiled into the executables
 MSVC-RUNTIME.txt            Windows only: the Microsoft Visual C++ runtime DLLs
+
+The icon is the Dareplane logo (https://github.com/bsdlab/Dareplane),
+MIT License, Copyright (c) 2023 bsdlab.

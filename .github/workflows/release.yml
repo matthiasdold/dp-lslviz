@@ -136,6 +136,7 @@ jobs:
           out="dist/$name"
           mkdir -p "$out"
           cp target/dist/dp-lslviz target/dist/xdf-replay target/release/liblsl.so "$out/"
+          cp packaging/icons/dp-lslviz-256.png "$out/dp-lslviz.png"
           cp packaging/README.txt "$out/"
           cp LICENSE "$out/LICENSE.txt"
           cp packaging/licenses/LICENSE-liblsl.txt "$out/"
@@ -179,6 +180,14 @@ jobs:
           cp target/release/liblsl.dylib "$app/Contents/Frameworks/"
           lipo -info "$app/Contents/MacOS/dp-lslviz" "$app/Contents/Frameworks/liblsl.dylib"
           sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          # The app icon (.icns) from the 1024 px master, in Apple's sizes.
+          iconset="dist/dp-lslviz.iconset"
+          mkdir -p "$iconset"
+          for s in 16 32 128 256 512; do
+            sips -z $s $s packaging/icons/dp-lslviz-1024.png --out "$iconset/icon_${s}x${s}.png" > /dev/null
+            sips -z $((s*2)) $((s*2)) packaging/icons/dp-lslviz-1024.png --out "$iconset/icon_${s}x${s}@2x.png" > /dev/null
+          done
+          iconutil -c icns "$iconset" -o "$app/Contents/Resources/dp-lslviz.icns"
           plutil -lint "$app/Contents/Info.plist"
           # Ad-hoc signature (no developer certificate): required for Apple
           # silicon. Inner code first, then the bundle.

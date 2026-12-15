@@ -145,6 +145,22 @@ const MSAA_SAMPLES: u32 = 1;
 /// How often discovery looks again while something is missing.
 const LOOKUP_EVERY: Duration = Duration::from_secs(3);
 
+/// The Dareplane logo as the window icon (title bar, taskbar, Alt+Tab).
+/// Stored as raw 128×128 RGBA pixels (`assets/icon-128.rgba`, made from
+/// `packaging/icons/dp-lslviz-1024.png`), so no image decoder is needed.
+/// macOS takes the icon from the app bundle instead.
+fn window_icon() -> egui::IconData {
+    const SIZE: u32 = 128;
+    const RGBA: &[u8] = include_bytes!("../../assets/icon-128.rgba");
+    // Checked at compile time: a wrong file size fails the build.
+    const _: () = assert!(RGBA.len() == (SIZE * SIZE * 4) as usize);
+    egui::IconData {
+        rgba: RGBA.to_vec(),
+        width: SIZE,
+        height: SIZE,
+    }
+}
+
 /// Opens the window and runs until it is closed. A missing liblsl is shown
 /// inside the window instead of failing (AGENTS.md). `raw_history_s`:
 /// seconds of raw history per stream (0 = no raw plane).
@@ -163,6 +179,9 @@ pub fn run(
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("dp-lslviz")
+            // Wayland matches windows to their .desktop file by this id.
+            .with_app_id("dp-lslviz")
+            .with_icon(window_icon())
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([720.0, 420.0]),
         renderer: eframe::Renderer::Wgpu,
