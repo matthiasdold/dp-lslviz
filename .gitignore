@@ -53,3 +53,7 @@ desktop.ini
 # Local test workspaces (they hold local paths and stream names). Example
 # workspaces for others go to examples/, without local paths.
 test-*.yaml
+
+# ---- Documentation site (zensical build) ------------------------------------
+/site/
+/.cache/

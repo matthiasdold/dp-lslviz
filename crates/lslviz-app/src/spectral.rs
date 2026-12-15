@@ -212,7 +212,12 @@ impl Spectral {
         let (tx, rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("spectral".into())
-            .spawn(move || run(rx))?;
+            .spawn(move || {
+                // Spectra are background work: they give way to ingest and
+                // to the recorder (AGENTS.md, "Light footprint").
+                crate::telemetry::background_thread();
+                run(rx)
+            })?;
         Ok(Spectral {
             jobs: Some(tx),
             thread: Some(thread),

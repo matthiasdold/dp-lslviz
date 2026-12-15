@@ -5,7 +5,7 @@ Thanks for your interest! Issues and pull requests are welcome.
 ## Before you start
 
 - Read [AGENTS.md](AGENTS.md). It holds the rules this code follows:
-  - performance targets and the footprint budget (the viewer runs next to recording software);
+  - performance targets and the footprint budget (kept light, so the viewer can run next to recording software);
   - threading: no async runtimes and no blocking locks on the hot paths;
   - no allocation in hot paths, backed by tests;
   - where `unsafe` is allowed, and the cross-platform rules.

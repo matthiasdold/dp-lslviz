@@ -1,7 +1,7 @@
 //! The process's own footprint (AGENTS.md: "Measure the footprint").
 //!
-//! OS-specific code lives in `cfg`-gated functions with a fallback, as the
-//! cross-platform rules require. Windows and macOS report `None` for now.
+//! The OS calls themselves live in `lslviz-os` (Windows, Linux, macOS, and a
+//! fallback that reports "unknown").
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,6 +31,7 @@ impl Sampler {
         std::thread::Builder::new()
             .name("telemetry".into())
             .spawn(move || {
+                background_thread();
                 let mut cpu = CpuMeter::new();
                 while !s.stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_secs(1));
@@ -83,46 +84,23 @@ impl CpuMeter {
     }
 }
 
-/// User + system CPU time of this process, in seconds.
-#[cfg(target_os = "linux")]
-fn process_cpu_seconds() -> Option<f64> {
-    // /proc/self/stat: fields 14 and 15 are utime and stime in clock ticks.
-    // The process name (field 2) may contain spaces, so split after its ')'.
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    let rest = stat.get(stat.rfind(')')? + 2..)?;
-    let mut fields = rest.split_whitespace().skip(11); // field 3 is the first here
-    let utime: f64 = fields.next()?.parse().ok()?;
-    let stime: f64 = fields.next()?.parse().ok()?;
-    // Ticks are 1/100 s ("USER_HZ") on every Linux platform we target.
-    Some((utime + stime) / 100.0)
+pub use lslviz_os::{process_cpu_seconds, resident_bytes};
+
+/// Lowers the calling thread's priority, for background work (spectra,
+/// discovery, file work, this sampler). If the OS refuses, the thread just
+/// keeps normal priority: logged once, at debug level.
+pub fn background_thread() {
+    if let Err(e) = lslviz_os::lower_current_thread_priority() {
+        log::debug!("thread priority not lowered: {e}");
+    }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn process_cpu_seconds() -> Option<f64> {
-    None
-}
-
-/// Resident memory of this process in bytes.
-#[cfg(target_os = "linux")]
-pub fn resident_bytes() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
-    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kib * 1024)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn resident_bytes() -> Option<u64> {
-    None
-}
-
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn reads_own_cpu_and_memory() {
-        assert!(resident_bytes().is_some_and(|b| b > 1_000_000));
+    fn cpu_meter_shows_a_busy_loop() {
         let mut m = CpuMeter::new();
         let t = Instant::now();
         let mut x = 0u64;

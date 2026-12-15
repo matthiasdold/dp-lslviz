@@ -12,6 +12,7 @@ members = [
     "crates/lslviz-testutil",
     "crates/lslviz-log",
     "crates/lslviz-render",
+    "crates/lslviz-os",
     "tools/synth-outlet",
     "tools/xdf-inspect",
     "tools/xdf-replay",
@@ -42,6 +43,7 @@ lslviz-xdf = { path = "crates/lslviz-xdf" }
 lslviz-replay = { path = "crates/lslviz-replay" }
 lslviz-log = { path = "crates/lslviz-log" }
 lslviz-render = { path = "crates/lslviz-render" }
+lslviz-os = { path = "crates/lslviz-os" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 # GUI. Default features minus what costs footprint without helping us:

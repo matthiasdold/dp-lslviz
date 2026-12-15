@@ -1,0 +1,16 @@
+[package]
+name = "lslviz-os"
+description = "The process's own CPU time and memory, and lower priority for background threads (OS calls)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# No dependencies: the few OS functions are declared by hand in the platform
+# modules (Windows: kernel32, macOS: libSystem, Linux: glibc), which Rust's
+# standard library links anyway.
+
+[lints]
+workspace = true

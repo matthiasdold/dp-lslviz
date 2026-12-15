@@ -41,6 +41,7 @@ impl<T: Send + 'static> Job<T> {
         let started = std::thread::Builder::new()
             .name("file-io".into())
             .spawn(move || {
+                crate::telemetry::background_thread();
                 let _ = tx.send(work());
                 ctx.request_repaint();
             });

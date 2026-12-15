@@ -3,7 +3,7 @@
 A fast, light viewer for live [Lab Streaming Layer (LSL)](https://labstreaminglayer.org) streams and XDF recordings, written in Rust. It runs on Windows, Linux and macOS.
 
 - **Many channels at high rates:** built for 100 channels at 22 kHz plus slower streams at the same time, with no dropped samples.
-- **Light next to the recorder:** it is meant to run on the same PC as the amplifier software and LabRecorder. CPU, memory and GPU use are kept low, and the status bar shows the viewer's own CPU and memory use (Linux for now; Windows and macOS will follow).
+- **Light footprint:** CPU, memory and GPU use are kept low, so it can run on the same PC as the amplifier software and LabRecorder. The status bar shows the viewer's own CPU and memory use. Background work (spectra, stream discovery) runs at lower priority.
 - **Time series** with 20 s of history per stream, scroll or sweep, gain and stacking per tile, and markers drawn in every tile.
 - **Filters:** common average reference, high-pass, low-pass and mains notch. Changing a filter re-filters the history, and every tile can show raw or filtered data.
 - **Spectra:** PSD (Welch, several channels overlaid) and a time-frequency plot (STFT) on the shared time axis.
@@ -12,7 +12,7 @@ A fast, light viewer for live [Lab Streaming Layer (LSL)](https://labstreamingla
 
 Recording and analysis are out of scope. Use [LabRecorder](https://github.com/labstreaminglayer/App-LabRecorder) to record.
 
-Documentation: <https://matthiasdold.github.io/dp-lslviz/> (in preparation)
+Documentation: <https://matthiasdold.github.io/dp-lslviz/> (sources in [`docs/`](docs/), built with [Zensical](https://zensical.org))
 
 ## Install
 

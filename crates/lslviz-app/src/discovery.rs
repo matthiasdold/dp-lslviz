@@ -57,6 +57,7 @@ impl Discovery {
         std::thread::Builder::new()
             .name("discovery".into())
             .spawn(move || {
+                crate::telemetry::background_thread();
                 // Blocks until a request arrives; ends when the Discovery
                 // (and with it `request`) is dropped.
                 for req in requests {

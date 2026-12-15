@@ -5,10 +5,13 @@ It must run on Linux, Windows and macOS. Recording and analysis are out of scope
 
 ## Context
 - **The maintainer is learning Rust** and knows Python well. See "Code style" below.
-- Design docs live in `docs/`: `01 Brainstorm.md` now, `02 Architecture.md` once it is
-  written. `docs/` is a symlink to the maintainer's **private** notes. It is not in git
-  and is missing in any clone. If you need it and it's missing, ask; don't guess. Never
-  copy content from `docs/` into tracked files without being asked.
+- The maintainer's design notes (`01 Brainstorm.md`, `02 Architecture.md`, `UI.md`,
+  `03 Publishing.md`) are **private** and not part of this repository. Locally they sit in
+  `obsdocs/` (a symlink, excluded from git), missing in any clone. If you need them and
+  they're missing, ask; don't guess. Never copy content from them into tracked files
+  without being asked.
+- `docs/` holds the **public** documentation site (Zensical, `zensical.toml`, published to
+  GitHub Pages by `.github/workflows/docs.yml`). Keep it in step with user-visible changes.
 - If a task would break a rule in this file, stop and say so. Don't work around the rule.
 
 ## Targets (acceptance criteria)
@@ -47,8 +50,9 @@ Rules:
   - Frame rate capped, configurable. Default 60 fps even on high-refresh displays,
     30 fps on a software adapter.
 - **Never raise thread or process priority.**
-  - Background work (spectra, discovery, file indexing) runs at below-normal priority
-    where the OS allows, in `cfg`-gated modules.
+  - Background work (spectra, discovery, file work, telemetry) runs at below-normal
+    priority: the thread calls `lslviz_app::telemetry::background_thread()` first
+    (`lslviz-os`). Ingest and playback pacing keep normal priority.
   - Thread pools are capped and never use every core by default.
 - **GPU:** request `PowerPreference::LowPower` by default. An integrated GPU easily
   handles about 0.5 M vertices per frame. The high-performance adapter is opt-in (`WGPU_POWER_PREF=high`; egui's own default is high).
@@ -115,8 +119,12 @@ frame by design.
 - Prefer safe iterators and `as_chunks::<N>()` / `chunks_exact` over manual indexing, so
   the compiler can remove bounds checks (`as_chunks` yields `[T; N]` arrays and measured
   2.2× faster than `chunks_exact` + `try_into` in the XDF decoder).
-- `unsafe` is allowed in only three places:
+- `unsafe` is allowed in only four places:
   - The liblsl FFI crate. Every block needs a `// SAFETY:` comment.
+  - `lslviz-os`: hand-declared OS functions (Windows kernel32, macOS libSystem, glibc)
+    for CPU time, memory and thread priority. No dependencies. Every block needs a
+    `// SAFETY:` comment; functions without pointer arguments are declared `safe fn`.
+    Struct layouts are checked by size tests.
   - `lslviz-testutil` (dev-dependency only): the counting allocator, because implementing
     `GlobalAlloc` is `unsafe` by definition.
   - Elsewhere, only if a benchmark shows a gain above 15 %. The crate must then opt out
@@ -211,6 +219,7 @@ Update this section whenever a crate is added.
 | `crates/lslviz-replay` | lib | XDF → paced LSL outlets: play clock, feeder, player thread (M8) | `lslviz-lsl`, `lslviz-xdf`, `log` |
 | `crates/lslviz-render` | lib | per-tile column cache; wgpu trace renderer (column ring texture, one draw call per tile) | `lslviz-core`, `wgpu`, `bytemuck` (no egui) |
 | `crates/lslviz-app` | lib `lslviz_app` + bins `dp-lslviz`, `dp-lslviz-cli` | eframe app: wires threads and crates together. Both bins call `lslviz_app::main()`; on Windows `dp-lslviz` is a GUI program (no console) and `dp-lslviz-cli` its console twin (elsewhere it only points to `dp-lslviz`) | all libs |
+| `crates/lslviz-os` | lib | the process's own CPU time and resident memory, lower thread priority (Windows, Linux, macOS + fallback; `unsafe` allowed) | nothing |
 | `crates/lslviz-log` | lib (binaries only) | logging backend: Python levels, stderr, Python TCP log protocol, `LogArgs` | `log`, `clap` |
 | `crates/lslviz-testutil` | lib, **dev-only** | counting allocator for no-allocation tests (`unsafe` allowed) | nothing |
 | `tools/synth-outlet` | bin | synthetic stress-test streams | `lslviz-lsl`, `lslviz-log` |

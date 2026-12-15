@@ -1814,6 +1814,7 @@ dependencies = [
  "lslviz-dsp",
  "lslviz-log",
  "lslviz-lsl",
+ "lslviz-os",
  "lslviz-render",
  "lslviz-replay",
  "lslviz-testutil",
@@ -1854,6 +1855,10 @@ dependencies = [
  "lslviz-testutil",
  "thiserror 2.0.18",
 ]
+
+[[package]]
+name = "lslviz-os"
+version = "0.1.0"
 
 [[package]]
 name = "lslviz-render"

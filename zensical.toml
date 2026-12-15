@@ -1,0 +1,72 @@
+# Documentation site (https://matthiasdold.github.io/dp-lslviz/), built with
+# Zensical (https://zensical.org), the successor of Material for MkDocs.
+#   pip install zensical
+#   zensical serve           preview at http://localhost:8000 while editing
+#   zensical build --strict  what CI runs (.github/workflows/docs.yml)
+# Pages live in docs/ (public). The maintainer's private notes are elsewhere.
+
+[project]
+site_name = "dp-lslviz"
+site_description = "A fast, light viewer for live LSL streams and XDF recordings"
+site_author = "Matthias Dold"
+site_url = "https://matthiasdold.github.io/dp-lslviz/"
+repo_url = "https://github.com/matthiasdold/dp-lslviz"
+repo_name = "matthiasdold/dp-lslviz"
+copyright = "Copyright &copy; 2026 Matthias Dold · MIT License"
+docs_dir = "docs"
+site_dir = "site"
+
+nav = [
+  { "Home" = "index.md" },
+  { "Install" = [
+      "install/windows.md",
+      "install/linux.md",
+      "install/macos.md",
+      "install/source.md",
+  ] },
+  { "Quick start" = "quickstart.md" },
+  { "User guide" = [
+      "guide/tiles.md",
+      "guide/filters.md",
+      "guide/spectra.md",
+      "guide/playback.md",
+      "guide/workspaces.md",
+      "guide/keys.md",
+  ] },
+  { "Footprint" = "footprint.md" },
+  { "Troubleshooting" = "troubleshooting.md" },
+  { "Contributing" = "contributing.md" },
+]
+
+[project.theme]
+language = "en"
+features = [
+  "navigation.instant",
+  "navigation.tracking",
+  "navigation.sections",
+  "navigation.top",
+  "toc.follow",
+]
+
+# Light and dark, following the system until the reader switches.
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to light mode"
+
+[project.markdown_extensions]
+toc = { permalink = true }
+tables = {}
+admonition = {}            # !!! note / !!! warning boxes
+pymdownx.details = {}      # ??? collapsible boxes
+# Fenced code blocks, and ```mermaid blocks drawn as diagrams.
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]

@@ -36,6 +36,7 @@ pollster.workspace = true
 rfd.workspace = true
 lslviz-lsl.workspace = true
 lslviz-render.workspace = true
+lslviz-os.workspace = true
 eframe.workspace = true
 serde.workspace = true
 yaml_serde.workspace = true
