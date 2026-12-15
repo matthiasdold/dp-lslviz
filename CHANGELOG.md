@@ -2,9 +2,11 @@
 
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
 ## [0.1.0] - 2026-12-15
 
-First public version, in preparation (0.1.0).
+First public version.
 
 ### Added
 - Live LSL viewer: discovery, one ingest thread per stream, 20 s of raw and filtered history per stream.
