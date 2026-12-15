@@ -5,16 +5,16 @@
 //! Nothing here blocks: the player indexes the file on its own thread,
 //! commands are sent without waiting, and the position and state are read
 //! from atomics every frame. The native file dialog runs on a helper
-//! thread too (see [`FileDialog`]).
+//! thread too (see `file_dialog`).
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{self, Button, RichText, Sense, Stroke, TextEdit, Ui, vec2};
 use lslviz_lsl::Lsl;
 use lslviz_replay::player::SPEED_RANGE;
 use lslviz_replay::{Command, Event, FileInfo, Options, Player, State};
 
+use super::file_dialog::{Answer, FileDialog, start_dir};
 use super::theme::{ACCENT, OK, WARN};
 use super::timeseries::rate_text;
 
@@ -52,40 +52,14 @@ pub(super) struct PlaybackUi {
     start_dir: Option<PathBuf>,
 }
 
-/// A native "Open file" dialog (`rfd`) that doesn't block the UI.
-///
-/// `rfd`'s blocking dialog would freeze the window until the user picks a
-/// file, and on macOS it may only run on the main thread. So the dialog is
-/// created here on the UI thread as a *future* (Python analogy: a coroutine
-/// object, created but not yet awaited), and a helper thread waits for it
-/// with `pollster::block_on` (like `asyncio.run` on that thread). The
-/// answer comes back over a channel that the UI checks every frame.
-struct FileDialog {
-    answer: Receiver<Option<PathBuf>>,
-}
-
-impl FileDialog {
-    /// Opens the dialog, starting in `dir` if given. `ctx` is woken when the
-    /// user has chosen, so the window needn't repaint while it waits.
-    fn open(ctx: &egui::Context, dir: Option<&Path>) -> std::io::Result<FileDialog> {
-        let mut dialog = rfd::AsyncFileDialog::new()
-            .set_title("Open an XDF recording")
-            .add_filter("XDF recordings", &["xdf"]);
-        if let Some(dir) = dir {
-            dialog = dialog.set_directory(dir);
-        }
-        let future = dialog.pick_file();
-        let (tx, answer) = mpsc::channel();
-        let ctx = ctx.clone();
-        std::thread::Builder::new()
-            .name("file-dialog".into())
-            .spawn(move || {
-                let picked = pollster::block_on(future).map(|f| f.path().to_path_buf());
-                let _ = tx.send(picked);
-                ctx.request_repaint();
-            })?;
-        Ok(FileDialog { answer })
-    }
+/// The playback settings a workspace keeps (UI.md §5.3, `playback:`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaybackPrefs {
+    pub last_file: Option<PathBuf>,
+    pub speed: f64,
+    pub looping: bool,
+    pub auto_add: bool,
+    pub events: bool,
 }
 
 impl PlaybackUi {
@@ -108,6 +82,37 @@ impl PlaybackUi {
             dialog: None,
             start_dir: start_dir(),
         }
+    }
+
+    /// What a workspace remembers of playback.
+    pub fn prefs(&self) -> PlaybackPrefs {
+        PlaybackPrefs {
+            last_file: (!self.path.trim().is_empty()).then(|| PathBuf::from(self.path.trim())),
+            speed: self.speed,
+            looping: self.looping,
+            auto_add: self.auto_add,
+            events: self.events,
+        }
+    }
+
+    /// Restores remembered preferences. The file is only put in the path
+    /// field (opening it is the user's choice); a running player keeps its
+    /// file but takes the speed and loop setting.
+    pub fn restore(&mut self, p: &PlaybackPrefs) {
+        if self.player.is_none()
+            && let Some(f) = &p.last_file
+        {
+            self.path = f.display().to_string();
+        }
+        if let Some(s) = parse_speed(&p.speed.to_string()) {
+            self.speed = s;
+            self.speed_text = s.to_string();
+            self.send(Command::Speed(s));
+        }
+        self.looping = p.looping;
+        self.send(Command::Loop(p.looping));
+        self.auto_add = p.auto_add;
+        self.events = p.events;
     }
 
     /// Opens `path` (closing the file played so far).
@@ -152,15 +157,15 @@ impl PlaybackUi {
 
     fn poll_dialog(&mut self, lsl: Option<&Lsl>) {
         let Some(d) = &self.dialog else { return };
-        match d.answer.try_recv() {
-            Err(TryRecvError::Empty) => {} // still open
-            Ok(picked) => {
+        match d.poll() {
+            Answer::Waiting => {}
+            Answer::Done(picked) => {
                 self.dialog = None;
                 if let (Some(path), Some(lsl)) = (picked, lsl) {
                     self.open(lsl, &path);
                 } // `None`: cancelled
             }
-            Err(TryRecvError::Disconnected) => {
+            Answer::Failed => {
                 self.dialog = None;
                 self.error = Some("the file dialog failed; type the path instead".into());
             }
@@ -168,7 +173,9 @@ impl PlaybackUi {
     }
 
     fn browse(&mut self, ctx: &egui::Context) {
-        match FileDialog::open(ctx, self.start_dir.as_deref()) {
+        let filter = ("XDF recordings", &["xdf"][..]);
+        let title = "Open an XDF recording";
+        match FileDialog::open(ctx, title, filter, self.start_dir.as_deref()) {
             Ok(d) => self.dialog = Some(d),
             Err(e) => self.error = Some(format!("cannot open the file dialog: {e}")),
         }
@@ -193,6 +200,33 @@ impl PlaybackUi {
                         && !self.added.contains(&s.source_id)
                 })
             })
+    }
+
+    /// The file's streams that are republished: (name, type) each.
+    pub fn republished(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.info.iter().flat_map(|info| {
+            info.streams
+                .iter()
+                .zip(&self.selected)
+                .filter(|&(_, &on)| on)
+                .map(|(s, _)| (s.name.as_str(), s.stream_type.as_str()))
+        })
+    }
+
+    /// Whether auto-add made (or declined) a tile for this source id.
+    pub fn handled(&self, source_id: &str) -> bool {
+        self.added.iter().any(|a| a == source_id)
+    }
+
+    /// Adds no tiles for this file's republished streams (the workspace on
+    /// screen already shows the recording). They stay in the Streams panel.
+    pub fn skip_tiles(&mut self) {
+        let Some(info) = &self.info else { return };
+        for (s, &on) in info.streams.iter().zip(&self.selected) {
+            if on && !self.added.contains(&s.source_id) {
+                self.added.push(s.source_id.clone());
+            }
+        }
     }
 
     /// Should a tile be added for the stream with this source id? Marks it
@@ -563,6 +597,10 @@ impl PlaybackUi {
             ui.checkbox(
                 &mut self.auto_add,
                 "Show republished streams in Viz (auto-add tiles)",
+            )
+            .on_hover_text(
+                "Not when the canvas already shows one of the file's streams \
+                 (e.g. from a workspace): the others then stay in the Streams panel",
             );
             ui.checkbox(&mut self.events, "Publish playback events")
                 .on_hover_text(
@@ -615,15 +653,6 @@ impl PlaybackUi {
             }
         }
     }
-}
-
-/// The working directory, else the executable's folder. Read once at start
-/// (the working directory of a running program doesn't change here).
-fn start_dir() -> Option<PathBuf> {
-    std::env::current_dir().ok().or_else(|| {
-        let exe = std::env::current_exe().ok()?;
-        exe.parent().map(Path::to_path_buf)
-    })
 }
 
 /// A speed typed by the user, if valid: `1.5`, `0,37`.

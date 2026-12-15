@@ -12,14 +12,27 @@ use crate::discovery::Found;
 use crate::ingest::{StreamMeta, Subscription};
 use crate::markers::MarkerSubscription;
 
-/// Whether `found` is the stream described by `known`: name + type, and the
-/// source id if the stream has one (UI.md §5.2), and the channel count.
-fn same_stream(known: &StreamMeta, found: &Found) -> bool {
-    let (a, b) = (known, &found.meta);
+/// Whether `found` is the stream described by `known`: name + type, the
+/// source id if both have one (UI.md §5.2), and the channel count if known
+/// (0: from a hand-written workspace). A republished XDF stream matches on
+/// name and type, so one workspace serves live recording and playback.
+pub fn same_stream(known: &StreamMeta, found: &StreamMeta) -> bool {
+    let (a, b) = (known, found);
     a.name == b.name
         && a.stream_type == b.stream_type
-        && (a.source_id.is_empty() || a.source_id == b.source_id)
-        && a.channels == b.channels
+        && (a.source_id.is_empty()
+            || a.source_id == b.source_id
+            || lslviz_replay::is_replay(&b.source_id)
+            || lslviz_replay::is_replay(&a.source_id))
+        && (a.channels == 0 || a.channels == b.channels)
+}
+
+/// Channels named in a workspace file, waiting for the stream's channel
+/// names (which come with its metadata, after it connects).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PendingChannels {
+    pub hidden: Vec<String>,
+    pub car_exclude: Vec<String>,
 }
 
 /// Slots are referred to by a number that never changes.
@@ -67,6 +80,9 @@ pub struct Slot {
     pub filter_error: Option<String>,
     /// Changed, not yet handed to the ingest thread (its queue was full).
     pub filters_pending: bool,
+    /// Hidden and CAR-excluded channels from a workspace file, by name,
+    /// until the channel names are known.
+    pub pending: Option<PendingChannels>,
 }
 
 impl Slot {
@@ -87,6 +103,7 @@ impl Slot {
             filters: FilterSpec::default(),
             filter_error: None,
             filters_pending: false,
+            pending: None,
         };
         slot.update_visible();
         slot
@@ -151,9 +168,78 @@ impl Slot {
                 .is_some_and(|s| s.stats.refiltering.load(Ordering::Relaxed))
     }
 
+    /// Takes the metadata of the stream it connects to. A slot from a
+    /// workspace may not have known the channel count: then its per-channel
+    /// state starts over at the real size.
+    pub fn adopt(&mut self, meta: StreamMeta) {
+        let n = meta.channels;
+        if n != self.meta.channels {
+            self.labels = numbered(n);
+            self.group = vec![0; n];
+            self.group_names = vec![String::new()];
+            self.labels_from_metadata = false;
+            self.hidden = vec![false; n];
+            self.update_visible();
+        }
+        self.meta = meta;
+    }
+
+    /// Whether the channel names are final (from the metadata, or numbered
+    /// because the stream has none).
+    pub fn labels_ready(&self) -> bool {
+        self.labels_from_metadata
+    }
+
+    /// The index of the channel named `label`.
+    pub fn channel(&self, label: &str) -> Option<usize> {
+        self.labels.iter().position(|l| l == label)
+    }
+
+    /// Applies channel names from a workspace file once the names are known
+    /// (call every frame; does nothing otherwise). `mains_hz` for the notch.
+    pub fn resolve_pending(&mut self, mains_hz: f64) {
+        if !self.labels_ready() {
+            return;
+        }
+        let Some(p) = self.pending.take() else {
+            return;
+        };
+        let hidden: Vec<usize> = p.hidden.iter().filter_map(|l| self.channel(l)).collect();
+        self.update_hidden(|ch, _| hidden.contains(&ch));
+        let mut exclude: Vec<usize> = p
+            .car_exclude
+            .iter()
+            .filter_map(|l| self.channel(l))
+            .collect();
+        exclude.sort_unstable();
+        exclude.dedup();
+        let unknown =
+            (p.hidden.len() + p.car_exclude.len()).saturating_sub(hidden.len() + exclude.len());
+        if unknown > 0 {
+            log::warn!(
+                "{}: {unknown} channel name(s) from the workspace not found in the stream",
+                self.meta.name
+            );
+        }
+        self.filter_ui.car_exclude = exclude;
+        self.commit_filters(mains_hz);
+    }
+
+    /// Names of channels `chs`.
+    pub fn names(&self, chs: impl IntoIterator<Item = usize>) -> Vec<String> {
+        chs.into_iter()
+            .filter_map(|c| self.labels.get(c).cloned())
+            .collect()
+    }
+
+    /// The hidden channels.
+    pub fn hidden(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.hidden.len()).filter(|&ch| self.hidden[ch])
+    }
+
     /// Whether `found` is this slot's stream.
     pub fn matches(&self, found: &Found) -> bool {
-        same_stream(&self.meta, found)
+        same_stream(&self.meta, &found.meta)
     }
 
     pub fn status(&self) -> Status {
@@ -321,7 +407,7 @@ impl MarkerSlot {
     }
 
     pub fn matches(&self, found: &Found) -> bool {
-        same_stream(&self.meta, found)
+        same_stream(&self.meta, &found.meta)
     }
 
     pub fn status(&self) -> Status {

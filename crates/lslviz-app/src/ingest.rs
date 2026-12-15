@@ -77,7 +77,7 @@ pub struct Stats {
 }
 
 impl Stats {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Stats {
             samples: AtomicU64::new(0),
             missing: AtomicU64::new(0),

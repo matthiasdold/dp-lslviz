@@ -22,6 +22,9 @@ rfd.workspace = true
 lslviz-lsl.workspace = true
 lslviz-render.workspace = true
 eframe.workspace = true
+serde.workspace = true
+yaml_serde.workspace = true
+dirs.workspace = true
 
 [dev-dependencies]
 lslviz-testutil.workspace = true

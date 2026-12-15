@@ -12,8 +12,8 @@
 //!   interleaved chunks, in place. [`FilterSpec`] is the setting,
 //!   [`Chain`] the running filter.
 //!
-//! Planned (M10): `spectral`: incremental Welch PSD and STFT on downsampled
-//! data (≤ ~200 Hz).
+//! - [`spectrum`]: a real FFT, incremental Welch PSD, periodograms for STFT
+//!   columns and an anti-aliased decimator (M10, run on the spectral thread).
 //!
 //! **Dependency rule:** pure Rust, works on plain `&[f32]` / `&mut [f32]` slices.
 //! It knows nothing about LSL, files or the GUI.
@@ -21,6 +21,7 @@
 pub mod biquad;
 pub mod chain;
 pub mod comb;
+pub mod spectrum;
 
 pub use chain::{Chain, FilterSpec, Notch, NotchPlan, SpecError};
 

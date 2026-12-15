@@ -16,6 +16,7 @@ mod gui;
 mod ingest;
 mod markers;
 mod monitor;
+mod spectral;
 mod telemetry;
 
 // Tests check that hot paths don't allocate (AGENTS.md).
@@ -46,6 +47,10 @@ struct Cli {
     /// then apply to new data only. Default: as long as the filtered history.
     #[arg(long, global = true, value_name = "SECONDS")]
     raw_history: Option<f64>,
+    /// Workspace file to open (default: the default workspace from
+    /// settings.yaml, else an empty canvas).
+    #[arg(long, value_name = "FILE")]
+    workspace: Option<PathBuf>,
     /// --log-level, --log-tcp, --log-tcp-level (shared by all our binaries).
     #[command(flatten)]
     log: LogArgs,
@@ -105,6 +110,7 @@ fn run(cli: Cli) -> Result<()> {
                     e.to_string()
                 }),
                 raw,
+                cli.workspace,
             )
         }
         Some(Command::List { wait }) => list(&load()?, wait),

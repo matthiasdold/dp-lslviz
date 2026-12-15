@@ -10,6 +10,7 @@ use lslviz_dsp::{FilterSpec, Notch};
 use lslviz_lsl::{Lsl, resolve_all};
 
 use crate::ingest::{StreamMeta, Subscription};
+use crate::spectral::{Handle, Kind, Request, Spectral};
 use crate::telemetry::{CpuMeter, resident_bytes};
 
 /// Filters for the stress test with DSP. `#[derive(clap::Args)]` turns the
@@ -32,6 +33,12 @@ pub struct FilterArgs {
     /// re-filtering the history (to measure the re-filter).
     #[arg(long)]
     refilter_after: Option<f64>,
+    /// Also compute spectra, as PSD and TFR tiles would (to measure their
+    /// cost): per stream a PSD of the first N channels (1 s segments,
+    /// 2 s average, up to 500 Hz) and a TFR of channel 0 (up to 200 Hz,
+    /// 0.5 s window, 25 ms steps).
+    #[arg(long, value_name = "N")]
+    spectra: Option<usize>,
 }
 
 impl FilterArgs {
@@ -98,7 +105,36 @@ pub fn run(
         streams.len()
     );
     let change = filters.refilter_after.map(|after| (after, spec));
-    print_loop(&streams, seconds, change);
+    // Optional spectra: one PSD and one TFR job per stream.
+    let spectral = filters.spectra.map(|_| Spectral::start()).transpose()?;
+    let mut jobs = Vec::new();
+    if let (Some(sp), Some(n)) = (&spectral, filters.spectra) {
+        for s in &streams {
+            let psd = Kind::Psd {
+                channels: (0..n.min(s.meta.channels)).collect(),
+                segment_s: 1.0,
+                average_s: 2.0,
+                f_max: 500.0,
+            };
+            let tfr = Kind::Tfr {
+                channel: 0,
+                f_max: 200.0_f64.min(0.45 * s.meta.rate),
+                window_s: 0.5,
+                hop_s: 0.025,
+            };
+            for kind in [psd, tfr] {
+                let request = Request {
+                    kind,
+                    plane: lslviz_core::Plane::Filtered,
+                };
+                jobs.extend(sp.submit(&request, &s.store, &s.time, &s.stats));
+            }
+        }
+        println!("spectra: {} jobs on the spectral thread", jobs.len());
+    }
+    print_loop(&streams, seconds, change, &jobs);
+    drop(jobs);
+    drop(spectral);
     // Stop every thread and report the first error, if any.
     let mut result = Ok(());
     for s in streams {
@@ -112,10 +148,12 @@ pub fn run(
 }
 
 /// `change`: after this many seconds, switch to these filters.
+/// `jobs`: spectral jobs, kept running and counted.
 fn print_loop(
     streams: &[Subscription],
     seconds: Option<f64>,
     mut change: Option<(f64, FilterSpec)>,
+    jobs: &[Handle],
 ) {
     let start = Instant::now();
     let mut cpu = CpuMeter::new();
@@ -195,6 +233,22 @@ fn print_loop(
                 mains_text(m),
             );
             *p = [n, missing, back];
+        }
+        if !jobs.is_empty() {
+            // Keep the jobs running (as a drawn tile would) and count what
+            // arrived: PSD updates and TFR columns.
+            let (mut updates, mut columns) = (0, 0);
+            for h in jobs {
+                h.touch();
+                h.drain(|f| {
+                    if f.times.is_empty() {
+                        updates += 1;
+                    } else {
+                        columns += f.times.len();
+                    }
+                });
+            }
+            println!("spectra: {updates} PSD updates, {columns} TFR columns in the last second");
         }
         let cpu_text = cpu.sample().map_or("n/a".into(), |c| format!("{c:.1} %"));
         let rss_text =

@@ -64,8 +64,19 @@ pub struct MarkerView<'a> {
     pub row: usize,
 }
 
+/// A PSD tile, as the channel menu offers it ("Add Ch05 to PSD…").
+pub struct PsdTarget {
+    pub id: TileId,
+    pub stream: StreamId,
+    pub channels: Vec<usize>,
+}
+
 /// Settings shared by all tiles for one frame.
 pub struct DrawCtx<'a> {
+    /// PSD tiles that channels can be added to.
+    pub psd_targets: &'a [PsdTarget],
+    /// The spectral thread, for PSD and TFR tiles (`None`: not running).
+    pub spectral: Option<&'a crate::spectral::Spectral>,
     /// Shown marker streams (U4: every tile shows all of them).
     pub markers: &'a [MarkerView<'a>],
     pub time: &'a TimeAxis,
@@ -104,6 +115,12 @@ pub enum Action {
     Pan(f64),
     /// Multiply the window by this factor.
     Zoom(f64),
+    /// A new PSD tile of this channel.
+    Psd(usize),
+    /// A new TFR tile of this channel.
+    Tfr(usize),
+    /// Add a channel (second) to a PSD tile (first).
+    AddToPsd(TileId, usize),
 }
 
 pub struct TimeSeriesTile {
@@ -200,6 +217,23 @@ impl TimeSeriesTile {
             self.gain = gain.clamp(GAIN_LIMITS.0, GAIN_LIMITS.1);
             self.refine_at = None; // the user's choice wins
         }
+    }
+
+    /// The fitted amplitude (points per signal unit; `None` before the
+    /// first fit) and the gain factor, for saving.
+    pub fn amplitude(&self) -> (Option<f32>, f32) {
+        (self.base.is_finite().then_some(self.base), self.gain)
+    }
+
+    /// Restores a saved amplitude: the fitted base (fitted afresh if
+    /// `None`) and the gain factor.
+    pub fn restore_amplitude(&mut self, base: Option<f32>, gain: f32) {
+        if let Some(b) = base.filter(|b| b.is_finite() && *b > 0.0) {
+            self.base = b;
+            self.fitted_once = true; // no refinement: the saved fit wins
+        }
+        self.set_gain(gain);
+        self.gain_text = fmt_sig(self.gain);
     }
 
     /// Fits the amplitude to the data once more (at the next frame), at
@@ -864,13 +898,38 @@ impl TimeSeriesTile {
             response.context_menu(|ui| {
                 ui.label(RichText::new(label).strong());
                 ui.separator();
-                let m10 = "PSD and TFR tiles arrive in milestone M10";
-                ui.add_enabled(false, egui::Button::new(format!("PSD of {label}")))
-                    .on_disabled_hover_text(m10);
-                ui.add_enabled(false, egui::Button::new(format!("Add {label} to PSD…")))
-                    .on_disabled_hover_text(m10);
-                ui.add_enabled(false, egui::Button::new(format!("TFR of {label}")))
-                    .on_disabled_hover_text(m10);
+                if ui.button(format!("PSD of {label}")).clicked() {
+                    actions.push(Action::Psd(ch));
+                }
+                let targets: Vec<&PsdTarget> = cx
+                    .psd_targets
+                    .iter()
+                    .filter(|t| t.stream == slot.id && !t.channels.contains(&ch))
+                    .collect();
+                ui.add_enabled_ui(!targets.is_empty(), |ui| {
+                    ui.menu_button(format!("Add {label} to PSD…"), |ui| {
+                        for t in &targets {
+                            let names: Vec<&str> = t
+                                .channels
+                                .iter()
+                                .take(4)
+                                .map(|&c| slot.labels[c].as_str())
+                                .collect();
+                            let more = if t.channels.len() > 4 { ", …" } else { "" };
+                            if ui
+                                .button(format!("PSD of {}{more}", names.join(", ")))
+                                .clicked()
+                            {
+                                actions.push(Action::AddToPsd(t.id, ch));
+                            }
+                        }
+                    });
+                })
+                .response
+                .on_disabled_hover_text("No PSD tile of this stream without this channel");
+                if ui.button(format!("TFR of {label}")).clicked() {
+                    actions.push(Action::Tfr(ch));
+                }
                 ui.separator();
                 if ui.button(format!("Select {label}")).clicked() {
                     actions.push(Action::Select(ch));
@@ -1206,6 +1265,11 @@ pub fn fmt_sig(v: f32) -> String {
 /// for a window of `seconds` shown over `max_lines` lines at most.
 pub fn nice_step(seconds: f64, max_lines: f64) -> f64 {
     let min_step = seconds / max_lines.max(1.0);
+    // An empty or broken span: a step of 0 would make every tick loop
+    // (`while tick <= end { tick += step }`) run forever.
+    if !(min_step.is_finite() && min_step > 0.0) {
+        return seconds.abs().max(1.0);
+    }
     let mut step = 10f64.powf(min_step.log10().floor());
     for m in [1.0, 2.0, 5.0, 10.0] {
         if step * m >= min_step {
@@ -1232,6 +1296,10 @@ mod tests {
         assert_eq!(nice_step(10.0, 4.0), 5.0);
         assert_eq!(nice_step(0.5, 10.0), 0.05);
         assert_eq!(nice_step(20.0, 15.0), 2.0);
+        for span in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let s = nice_step(span, 10.0);
+            assert!(s.is_nan() || s > 0.0, "{span}: {s}");
+        }
         assert_eq!(format_seconds(2.0, 1.0), "2 s");
         assert_eq!(format_seconds(0.05, 0.05), "0.05 s");
     }

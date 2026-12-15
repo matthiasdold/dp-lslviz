@@ -119,6 +119,42 @@ impl Grid {
         }
     }
 
+    /// The columns, left to right: width share, tiles top to bottom and
+    /// their height shares (for saving the layout).
+    pub fn columns(&self) -> impl Iterator<Item = (f32, &[TileId], &[f32])> {
+        self.columns
+            .iter()
+            .map(|c| (c.width, c.tiles.as_slice(), c.heights.as_slice()))
+    }
+
+    /// A grid from saved columns `(width, tiles, heights)`. Shares that
+    /// don't fit (wrong count, not positive) become equal; all are
+    /// normalized, so a hand-edited file needn't add up to 1.
+    pub fn from_columns(columns: Vec<(f32, Vec<TileId>, Vec<f32>)>) -> Grid {
+        let valid = |v: f32| v.is_finite() && v > 0.0;
+        let mut grid = Grid::default();
+        for (width, tiles, heights) in columns {
+            if tiles.is_empty() {
+                continue;
+            }
+            let heights = if heights.len() == tiles.len() && heights.iter().all(|&h| valid(h)) {
+                heights
+            } else {
+                vec![1.0; tiles.len()]
+            };
+            grid.columns.push(Column {
+                width: if valid(width) { width } else { 1.0 },
+                tiles,
+                heights,
+            });
+        }
+        normalize(grid.columns.iter_mut().map(|c| &mut c.width));
+        for c in &mut grid.columns {
+            normalize(c.heights.iter_mut());
+        }
+        grid
+    }
+
     /// Removes a tile; its space goes to its neighbours. Returns whether it
     /// was there.
     pub fn remove(&mut self, id: TileId) -> bool {

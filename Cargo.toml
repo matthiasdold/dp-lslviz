@@ -63,6 +63,13 @@ bytemuck = { version = "1", features = ["derive"] }
 # tests, rfd's file dialog in the app (tiny, already in the tree via eframe).
 pollster = "1"
 libloading = "0.8"
+# Workspace files (UI.md §5): `serde` derives the (de)serialisation of plain
+# structs; `yaml_serde` is the YAML format, the maintained successor of the
+# archived `serde_yaml` (YAML organisation; libyaml translated to Rust, no C
+# toolchain). `dirs` finds the OS config folder for settings.yaml.
+serde = { version = "1", features = ["derive"] }
+yaml_serde = "0.10"
+dirs = "6"
 log = "0.4"
 thiserror = "2"
 

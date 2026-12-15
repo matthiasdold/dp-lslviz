@@ -34,12 +34,17 @@
 
 mod chrome;
 mod colour;
+mod file_dialog;
+mod files;
 mod follow;
 mod layout;
 mod playback;
+mod settings;
+mod spectra;
 mod streams;
 mod theme;
 mod timeseries;
+mod workspace;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -49,19 +54,82 @@ use eframe::egui::{
 };
 use eframe::egui_wgpu::{self, WgpuSetup, WgpuSetupCreateNew};
 use eframe::wgpu::{self, PowerPreference};
+use lslviz_core::Plane;
 use lslviz_lsl::Lsl;
 use lslviz_render::TraceRenderer;
 
 use crate::discovery::{Discovery, Found};
 use crate::ingest::Subscription;
 use crate::markers::MarkerSubscription;
+use crate::spectral::Spectral;
 use crate::telemetry::Sampler;
 use colour::{Colormap, ColourMode};
 use layout::{Grid, Place, TileId, drop_target};
 use playback::PlaybackUi;
+use spectra::{PsdTile, TfrTile};
 use streams::{MarkerSlot, Slot, StreamId};
 use theme::{ACCENT, CANVAS, MARKERS, ThemeChoice};
-use timeseries::{Action, DrawCtx, MarkerView, TimeSeriesTile};
+use timeseries::{Action, DrawCtx, MarkerView, PsdTarget, TimeSeriesTile};
+
+/// A tile of the canvas, of one of the three kinds (UI.md §3.3).
+///
+/// An `enum` whose variants carry data: like a Python `Union` of three
+/// classes, but `match` makes us handle every kind wherever the kind
+/// matters.
+// The variants differ in size (a few hundred bytes); with a handful of
+// tiles, boxing the big one would only add an indirection.
+#[allow(clippy::large_enum_variant)]
+pub enum Tile {
+    Series(TimeSeriesTile),
+    Psd(PsdTile),
+    Tfr(TfrTile),
+}
+
+impl Tile {
+    pub fn stream(&self) -> StreamId {
+        match self {
+            Tile::Series(t) => t.stream,
+            Tile::Psd(t) => t.stream,
+            Tile::Tfr(t) => t.stream,
+        }
+    }
+
+    /// The plane the tile reads.
+    pub fn input(&self) -> Plane {
+        match self {
+            Tile::Series(t) => t.input,
+            Tile::Psd(t) => t.input,
+            Tile::Tfr(t) => t.input,
+        }
+    }
+
+    pub fn is_spectral(&self) -> bool {
+        !matches!(self, Tile::Series(_))
+    }
+
+    fn ui(
+        &mut self,
+        ui: &mut Ui,
+        id: TileId,
+        rect: Rect,
+        slot: &Slot,
+        cx: &DrawCtx<'_>,
+    ) -> Vec<Action> {
+        match self {
+            Tile::Series(t) => t.ui(ui, id, rect, slot, cx),
+            Tile::Psd(t) => t.ui(ui, id, rect, slot, cx),
+            Tile::Tfr(t) => t.ui(ui, id, rect, slot, cx),
+        }
+    }
+}
+
+/// What kind of tile to add, with its channels.
+#[derive(Clone, Debug, PartialEq)]
+enum NewTile {
+    Series,
+    Psd(Vec<usize>, Plane),
+    Tfr(usize, Plane),
+}
 
 /// Seconds of (filtered) history kept per stream: the longest window.
 /// The raw history is `--raw-history`, at most this.
@@ -80,7 +148,13 @@ const LOOKUP_EVERY: Duration = Duration::from_secs(3);
 /// Opens the window and runs until it is closed. A missing liblsl is shown
 /// inside the window instead of failing (AGENTS.md). `raw_history_s`:
 /// seconds of raw history per stream (0 = no raw plane).
-pub fn run(lsl: Result<Lsl, String>, raw_history_s: f64) -> anyhow::Result<()> {
+pub fn run(
+    lsl: Result<Lsl, String>,
+    raw_history_s: f64,
+    workspace: Option<std::path::PathBuf>,
+) -> anyhow::Result<()> {
+    // Read before the window opens (the UI thread does no file I/O).
+    let startup = workspace::Startup::read(workspace);
     // The integrated, low-power GPU by default (AGENTS.md); egui's default
     // is the high-performance one. `WGPU_POWER_PREF=high` opts in.
     let mut setup = WgpuSetupCreateNew::without_display_handle();
@@ -105,7 +179,15 @@ pub fn run(lsl: Result<Lsl, String>, raw_history_s: f64) -> anyhow::Result<()> {
     eframe::run_native(
         "dp-lslviz",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, lsl, high_perf, raw_history_s)))),
+        Box::new(move |cc| {
+            Ok(Box::new(App::new(
+                cc,
+                lsl,
+                high_perf,
+                raw_history_s,
+                startup,
+            )))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("cannot open the window: {e}"))
 }
@@ -155,6 +237,17 @@ enum Pick {
 struct AddTile {
     pick: Option<Pick>,
     place: PlaceChoice,
+    kind: TileKind,
+    /// PSD: the ticked channels; TFR: the first one.
+    channels: Vec<usize>,
+    input: Plane,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TileKind {
+    Series,
+    Psd,
+    Tfr,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,7 +287,7 @@ struct App {
     /// Display panel: draw markers at all.
     show_markers: bool,
     next_stream: StreamId,
-    tiles: BTreeMap<TileId, TimeSeriesTile>,
+    tiles: BTreeMap<TileId, Tile>,
     next_tile: TileId,
     grid: Grid,
     /// The "selected tile": new tiles go next to it.
@@ -234,6 +327,11 @@ struct App {
     sampler: Option<Sampler>,
     /// The Playback tab and its player (M8).
     playback: PlaybackUi,
+    /// The workspace file and settings.yaml (UI.md §5).
+    ws: workspace::WorkspaceFile,
+    /// The spectral thread (M10): started with the first PSD or TFR tile.
+    /// `Err`: it could not be started (reported in the tiles).
+    spectral: Option<Result<Spectral, String>>,
     /// Smooth scrolling of the live view's right edge.
     follow: follow::Follow,
     /// Origin of the steady clock `follow` runs on.
@@ -246,9 +344,11 @@ impl App {
         lsl: Result<Lsl, String>,
         high_perf: bool,
         raw_history_s: f64,
+        startup: workspace::Startup,
     ) -> App {
         theme::install(&cc.egui_ctx);
-        ThemeChoice::FollowOs.apply(&cc.egui_ctx);
+        let theme: ThemeChoice = startup.settings.theme.into();
+        theme.apply(&cc.egui_ctx);
         // Discovery wakes the window when its answer is ready, so the UI
         // doesn't have to poll. `egui::Context` is a cheap, thread-safe handle.
         let discovery = lsl.as_ref().ok().and_then(|lsl| {
@@ -264,7 +364,7 @@ impl App {
                 }
             }
         });
-        App {
+        let mut app = App {
             lsl,
             raw_history_s,
             discovery,
@@ -302,7 +402,7 @@ impl App {
             colour: ColourMode::Uniform,
             colormap: Colormap::Viridis,
             selected: None,
-            theme: ThemeChoice::FollowOs,
+            theme,
             fps_cap: 60.0,
             line_px: 1.0,
             axis_labels: true,
@@ -314,9 +414,28 @@ impl App {
                 .inspect_err(|e| log::warn!("no CPU/memory telemetry: {e}"))
                 .ok(),
             playback: PlaybackUi::new(),
+            ws: workspace::WorkspaceFile::new(
+                startup.settings,
+                startup.settings_path,
+                startup.settings_error,
+            ),
+            spectral: None,
             follow: follow::Follow::default(),
             started: Instant::now(),
+        };
+        // The workspace to start with (`--workspace`, else the default).
+        // A broken file is reported and left untouched: it doesn't become
+        // the file that changes are saved to.
+        match startup.workspace {
+            Some((path, Ok(ws))) => app.adopt_workspace(path, ws),
+            Some((path, Err(e))) => {
+                let msg = format!("cannot open {}: {e}", path.display());
+                log::error!("{msg}");
+                app.ws.error = Some(msg);
+            }
+            None => {}
         }
+        app
     }
 
     // ------------------------------------------------------------------
@@ -384,7 +503,21 @@ impl App {
                 }
                 self.set_found(rest);
                 // Republished XDF streams get a tile each (UI.md §4,
-                // auto-add); existing tiles were reconnected above.
+                // auto-add); existing tiles were reconnected above. But if a
+                // tile that auto-add didn't make (from a workspace, or added
+                // by hand) shows one of the file's streams, the layout is
+                // made for this recording: nothing is added.
+                let covered = self.playback.republished().any(|(name, ty)| {
+                    self.slots.iter().any(|s| {
+                        s.meta.name == name
+                            && s.meta.stream_type == ty
+                            && !self.playback.handled(&s.meta.source_id)
+                            && self.tiles.values().any(|t| t.stream() == s.id)
+                    })
+                });
+                if covered {
+                    self.playback.skip_tiles();
+                }
                 let replayed: Vec<String> = self
                     .found
                     .iter()
@@ -392,7 +525,7 @@ impl App {
                     .map(|f| f.meta.uid.clone())
                     .collect();
                 for uid in replayed {
-                    self.add_tile(Pick::Found(uid), Place::NewColumn);
+                    self.add_tile(Pick::Found(uid), Place::NewColumn, NewTile::Series);
                 }
                 if self.auto_add && self.tiles.is_empty() {
                     // The busiest stream: the stress test's main stream.
@@ -403,7 +536,7 @@ impl App {
                         .max_by(|a, b| load(a).total_cmp(&load(b)))
                         .map(|f| f.meta.uid.clone());
                     if let Some(uid) = best {
-                        self.add_tile(Pick::Found(uid), Place::NewColumn);
+                        self.add_tile(Pick::Found(uid), Place::NewColumn, NewTile::Series);
                     }
                 }
             }
@@ -437,7 +570,7 @@ impl App {
         ) {
             Ok(s) => {
                 slot.filters_pending = false;
-                slot.meta = found.meta;
+                slot.adopt(found.meta);
                 slot.sub = Some(s);
                 slot.error = None;
             }
@@ -501,8 +634,8 @@ impl App {
     // Tiles
     // ------------------------------------------------------------------
 
-    /// Adds a time-series tile for `pick` at `place`.
-    fn add_tile(&mut self, pick: Pick, place: Place) {
+    /// Adds a tile of `kind` for `pick` at `place`.
+    fn add_tile(&mut self, pick: Pick, place: Place, kind: NewTile) {
         let stream = match pick {
             Pick::Slot(id) => id,
             Pick::Found(uid) => {
@@ -520,7 +653,12 @@ impl App {
         self.auto_add = false;
         let id = self.next_tile;
         self.next_tile += 1;
-        self.tiles.insert(id, TimeSeriesTile::new(stream));
+        let tile = match kind {
+            NewTile::Series => Tile::Series(TimeSeriesTile::new(stream)),
+            NewTile::Psd(channels, input) => Tile::Psd(PsdTile::new(stream, channels, input)),
+            NewTile::Tfr(channel, input) => Tile::Tfr(TfrTile::new(stream, channel, input)),
+        };
+        self.tiles.insert(id, tile);
         self.grid.insert(id, place);
         self.focused = Some(id);
         self.schedule_lookup();
@@ -554,8 +692,8 @@ impl App {
         }
         // The last tile of a stream: drop its slot, which stops the ingest
         // thread and frees the history.
-        let sid = tile.stream;
-        if !self.tiles.values().any(|t| t.stream == sid) {
+        let sid = tile.stream();
+        if !self.tiles.values().any(|t| t.stream() == sid) {
             self.slots.retain(|s| s.id != sid);
             if self.selected.is_some_and(|(s, _)| s == sid) {
                 self.selected = None;
@@ -627,10 +765,10 @@ impl App {
         self.tiles
             .values()
             .filter_map(|t| {
-                let sub = self.slot(t.stream)?.sub.as_ref()?;
+                let sub = self.slot(t.stream())?.sub.as_ref()?;
                 let oldest = sub
                     .time
-                    .time_at(sub.store.plane(t.input).readable().start)?;
+                    .time_at(sub.store.plane(t.input()).readable().start)?;
                 Some(frozen_at - oldest - self.time.window_s)
             })
             .fold(HISTORY_S, f64::min)
@@ -647,6 +785,23 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let typing = ctx.egui_wants_keyboard_input();
+        let (save_as, save, open) = ctx.input_mut(|i| {
+            // Ctrl+Shift+S first: Ctrl+S would also match it.
+            let save_as = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+            (
+                save_as,
+                i.consume_key(Modifiers::COMMAND, Key::S),
+                i.consume_key(Modifiers::COMMAND, Key::O),
+            )
+        });
+        if save_as {
+            self.ask_save_as(ctx);
+        } else if save {
+            self.save_workspace(ctx);
+        }
+        if open {
+            self.ask_open(ctx);
+        }
         let (viz, playback, theme, freeze, gain) = ctx.input_mut(|i| {
             let gain = if typing {
                 0.0
@@ -680,7 +835,10 @@ impl App {
             self.set_frozen(!self.time.frozen);
         }
         if gain != 0.0
-            && let Some(t) = self.tiles.values_mut().find(|t| t.hovered)
+            && let Some(t) = self.tiles.values_mut().find_map(|t| match t {
+                Tile::Series(s) if s.hovered => Some(s),
+                _ => None,
+            })
         {
             t.change_gain(gain);
         }
@@ -738,7 +896,30 @@ impl App {
         } else {
             Vec::new()
         };
+        // The spectral thread starts with the first PSD or TFR tile and then
+        // stays (it sleeps without jobs).
+        if self.spectral.is_none() && self.tiles.values().any(Tile::is_spectral) {
+            self.spectral = Some(Spectral::start().map_err(|e| {
+                log::error!("cannot start the spectral thread: {e}");
+                format!("cannot start the spectral thread: {e}")
+            }));
+        }
+        // PSD tiles a channel can be added to (right-click menu).
+        let psd_targets: Vec<PsdTarget> = self
+            .tiles
+            .iter()
+            .filter_map(|(&id, t)| match t {
+                Tile::Psd(p) => Some(PsdTarget {
+                    id,
+                    stream: p.stream,
+                    channels: p.channels.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
         let cx = DrawCtx {
+            psd_targets: &psd_targets,
+            spectral: self.spectral.as_ref().and_then(|s| s.as_ref().ok()),
             markers: &markers,
             time: &self.time,
             colour: self.colour,
@@ -760,7 +941,7 @@ impl App {
             let Some(tile) = self.tiles.get_mut(&id) else {
                 continue;
             };
-            let Some(slot) = self.slots.iter().find(|s| s.id == tile.stream) else {
+            let Some(slot) = self.slots.iter().find(|s| s.id == tile.stream()) else {
                 continue;
             };
             for a in tile.ui(ui, id, rect, slot, &cx) {
@@ -832,8 +1013,31 @@ impl App {
     }
 
     fn apply(&mut self, id: TileId, action: Action) {
-        let stream = self.tiles.get(&id).map(|t| t.stream);
+        let stream = self.tiles.get(&id).map(Tile::stream);
         match action {
+            Action::Psd(ch) | Action::Tfr(ch) => {
+                let (Some(s), Some(input)) = (stream, self.tiles.get(&id).map(Tile::input)) else {
+                    return;
+                };
+                let kind = match action {
+                    Action::Psd(_) => NewTile::Psd(vec![ch], input),
+                    _ => NewTile::Tfr(ch, input),
+                };
+                // Spectra gather in one column: below the newest spectral
+                // tile, or in a new column right of this tile.
+                let place = self
+                    .tiles
+                    .iter()
+                    .rev()
+                    .find(|(t, tile)| tile.is_spectral() && self.grid.contains(**t))
+                    .map_or(Place::Right(id), |(t, _)| Place::Below(*t));
+                self.add_tile(Pick::Slot(s), place, kind);
+            }
+            Action::AddToPsd(target, ch) => {
+                if let Some(Tile::Psd(t)) = self.tiles.get_mut(&target) {
+                    t.add_channel(ch);
+                }
+            }
             Action::Close => self.close_tile(id),
             Action::StartMove => self.moving = Some(id),
             Action::Focus => self.focused = Some(id),
@@ -928,12 +1132,15 @@ impl eframe::App for App {
             self.next_lookup = None;
             self.refresh();
         }
+        let mains = f64::from(self.mains_hz);
         for slot in &mut self.slots {
             slot.poll_channels();
+            slot.resolve_pending(mains);
             slot.apply_filters();
         }
         self.update_end_time();
         self.shortcuts(&ctx);
+        self.tick_workspace(&ctx);
 
         let dark = ctx.theme() == egui::Theme::Dark;
         // `Style` is shared behind an `Arc`: cloning it copies a pointer.

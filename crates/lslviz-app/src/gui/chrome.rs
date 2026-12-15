@@ -17,7 +17,10 @@ use super::colour::{Colormap, ColourMode};
 use super::streams::Status;
 use super::theme::{ACCENT, OK, ThemeChoice, WARN};
 use super::timeseries::{fmt_sig, rate_text};
-use super::{AddTile, App, HISTORY_S, Panel, Pick, PlaceChoice, Tab, WINDOWS_S, dropdown};
+use super::{
+    AddTile, App, HISTORY_S, NewTile, Panel, Pick, PlaceChoice, Tab, TileKind, WINDOWS_S, dropdown,
+};
+use lslviz_core::Plane;
 use lslviz_dsp::chain::MAX_FRACTION;
 use lslviz_dsp::{Notch, NotchPlan};
 
@@ -36,9 +39,6 @@ fn hz_field(ui: &mut Ui, value: &mut f64, max: f64, enabled: bool) -> bool {
     );
     r.drag_stopped() || (r.changed() && !r.dragged())
 }
-
-const M10: &str = "PSD and TFR tiles arrive in milestone M10";
-const LATER: &str = "Workspace files (YAML) come in a later round";
 
 impl App {
     pub(super) fn tab_bar(&mut self, ui: &mut Ui) {
@@ -65,19 +65,7 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button("Workspace ▾", |ui| {
-                    for item in [
-                        "Save",
-                        "Save as…   Ctrl+S",
-                        "Open…   Ctrl+O",
-                        "Recent",
-                        "Use as default workspace",
-                        "Show file in folder",
-                    ] {
-                        ui.add_enabled(false, Button::new(item))
-                            .on_disabled_hover_text(LATER);
-                    }
-                });
+                self.workspace_menu(ui);
                 let label = if dark { "◐ Dark" } else { "◐ Light" };
                 if ui
                     .button(label)
@@ -86,14 +74,130 @@ impl App {
                 {
                     self.toggle_theme(ui.ctx());
                 }
-                ui.label(
-                    RichText::new("default workspace · not saved")
-                        .monospace()
-                        .weak(),
-                )
-                .on_hover_text(LATER);
+                self.workspace_status(ui, dark);
             });
         });
+    }
+
+    /// Workspace ▾ (UI.md §3.2, §6.6).
+    fn workspace_menu(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let path = self.ws.path.clone();
+        let busy = self.ws.busy();
+        // What was chosen; done after the menu, which borrows `self`.
+        let mut save = false;
+        let mut save_as = false;
+        let mut open = false;
+        let mut recent = None;
+        let mut set_default = None;
+        ui.menu_button("Workspace ▾", |ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                save = ui
+                    .add(Button::new("Save").shortcut_text("Ctrl+S"))
+                    .on_hover_text("Changes are also saved automatically, 2 s after the last one")
+                    .clicked();
+                save_as = ui
+                    .add(Button::new("Save as…").shortcut_text("Ctrl+Shift+S"))
+                    .clicked();
+                open = ui
+                    .add(Button::new("Open…").shortcut_text("Ctrl+O"))
+                    .clicked();
+                ui.menu_button("Recent", |ui| {
+                    let list = &self.ws.settings.recent_workspaces;
+                    if list.is_empty() {
+                        ui.weak("none yet");
+                    }
+                    for p in list {
+                        let name = p.file_name().map_or_else(
+                            || p.display().to_string(),
+                            |n| n.to_string_lossy().into_owned(),
+                        );
+                        if ui
+                            .button(name)
+                            .on_hover_text(p.display().to_string())
+                            .clicked()
+                        {
+                            recent = Some(p.clone());
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            let default = self.ws.settings.default_workspace.clone();
+            let is_default = path.is_some() && path == default;
+            let can_save = self.ws.can_save_settings();
+            if ui
+                .add_enabled(
+                    can_save && path.is_some() && !is_default,
+                    Button::new("Use as default workspace"),
+                )
+                .on_hover_text("Opened when dp-lslviz starts without --workspace")
+                .on_disabled_hover_text(if !can_save {
+                    "settings.yaml can't be saved (see the tab bar)"
+                } else if is_default {
+                    "This is the default workspace"
+                } else {
+                    "Save the workspace to a file first"
+                })
+                .clicked()
+            {
+                set_default = Some(path.clone());
+            }
+            if let Some(d) = &default
+                && ui
+                    .add_enabled(can_save, Button::new("Start with an empty canvas"))
+                    .on_hover_text(format!("Now: {}", d.display()))
+                    .clicked()
+            {
+                set_default = Some(None);
+            }
+            if let Some(p) = &path {
+                ui.separator();
+                ui.weak(p.display().to_string());
+            }
+        });
+        if save {
+            self.save_workspace(&ctx);
+        }
+        if save_as {
+            self.ask_save_as(&ctx);
+        }
+        if open {
+            self.ask_open(&ctx);
+        }
+        if let Some(p) = recent {
+            self.open_workspace(&ctx, p);
+        }
+        if let Some(d) = set_default {
+            self.ws.settings.default_workspace = d;
+        }
+    }
+
+    /// `✓ saved` / `● unsaved` and the workspace's name, or a problem.
+    fn workspace_status(&self, ui: &mut Ui, dark: bool) {
+        let ws = &self.ws;
+        if let Some(e) = ws.error.as_ref().or(ws.settings_error.as_ref()) {
+            ui.colored_label(WARN.get(dark), "⚠ workspace")
+                .on_hover_text(e);
+        }
+        let (text, hover) = match (ws.title(), ws.dirty) {
+            (None, _) => (
+                "default workspace · not saved".to_string(),
+                "Workspace ▾ → Save as… keeps this layout and saves every change".to_string(),
+            ),
+            (Some(t), false) => (
+                format!("{t} · ✓ saved"),
+                ws.path
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.display().to_string()),
+            ),
+            (Some(t), true) => (
+                format!("{t} · ● unsaved"),
+                "Saved automatically 2 s after the last change".to_string(),
+            ),
+        };
+        ui.label(RichText::new(text).monospace().weak())
+            .on_hover_text(hover);
     }
 
     pub(super) fn quick_bar(&mut self, ui: &mut Ui) {
@@ -106,16 +210,24 @@ impl App {
                 let pick = self
                     .focused
                     .and_then(|t| self.tiles.get(&t))
-                    .map(|t| Pick::Slot(t.stream))
+                    .map(|t| Pick::Slot(t.stream()))
                     .or_else(|| {
                         self.found
                             .iter()
                             .find(|f| f.is_trace)
                             .map(|f| Pick::Found(f.meta.uid.clone()))
                     });
+                // The linked selection preselects the channel for spectra.
+                let channel = match (&pick, self.selected) {
+                    (Some(Pick::Slot(s)), Some((sel, ch))) if *s == sel => ch,
+                    _ => 0,
+                };
                 self.add_tile = Some(AddTile {
                     pick,
                     place: self.last_place,
+                    kind: TileKind::Series,
+                    channels: vec![channel],
+                    input: Plane::Filtered,
                 });
                 self.refresh();
             }
@@ -131,7 +243,7 @@ impl App {
                     if panel == Panel::Streams && !open {
                         self.refresh();
                         if self.panel_stream.is_none() {
-                            self.panel_stream = self.focused.and_then(|t| self.tiles.get(&t)).map(|t| t.stream);
+                            self.panel_stream = self.focused.and_then(|t| self.tiles.get(&t)).map(|t| t.stream());
                         }
                     }
                 }
@@ -419,7 +531,7 @@ impl App {
                 self.last_place = choice;
             }
             let place = self.place_for(choice);
-            self.add_tile(Pick::Found(uid), place);
+            self.add_tile(Pick::Found(uid), place, NewTile::Series);
             self.panel_stream = self.slots.last().map(|s| s.id);
         }
 
@@ -707,14 +819,41 @@ impl App {
                 .num_columns(2)
                 .spacing([16.0, 10.0])
                 .show(ui, |ui| {
+                    // The picked stream's rate and channel names. (Found
+                    // streams are not connected yet: their names come with
+                    // the full metadata, so they are numbered here.)
+                    let (rate, labels): (f64, Vec<String>) = match &dialog.pick {
+                        Some(Pick::Slot(id)) => self
+                            .slots
+                            .iter()
+                            .find(|s| s.id == *id)
+                            .map_or((0.0, Vec::new()), |s| (s.meta.rate, s.labels.clone())),
+                        Some(Pick::Found(uid)) => self
+                            .found
+                            .iter()
+                            .find(|f| f.meta.uid == *uid)
+                            .map_or((0.0, Vec::new()), |f| {
+                                (
+                                    f.meta.rate,
+                                    (1..=f.meta.channels).map(|i| format!("Ch{i}")).collect(),
+                                )
+                            }),
+                        None => (0.0, Vec::new()),
+                    };
+                    let regular = rate > 0.0;
                     ui.label("Kind");
                     ui.horizontal(|ui| {
-                        let _ = ui.radio(true, "Time series");
-                        ui.add_enabled(false, egui::RadioButton::new(false, "PSD"))
-                            .on_disabled_hover_text(M10);
-                        ui.add_enabled(false, egui::RadioButton::new(false, "TFR"))
-                            .on_disabled_hover_text(M10);
+                        ui.radio_value(&mut dialog.kind, TileKind::Series, "Time series");
+                        ui.add_enabled_ui(regular, |ui| {
+                            ui.radio_value(&mut dialog.kind, TileKind::Psd, "PSD");
+                            ui.radio_value(&mut dialog.kind, TileKind::Tfr, "TFR");
+                        })
+                        .response
+                        .on_disabled_hover_text("Spectra need a stream with a regular rate");
                     });
+                    if !regular {
+                        dialog.kind = TileKind::Series;
+                    }
                     ui.end_row();
 
                     ui.label("Stream");
@@ -755,9 +894,62 @@ impl App {
                         });
                     ui.end_row();
 
-                    ui.label("Channels");
-                    ui.weak("the whole stream; hide channels later in Streams");
+                    dialog.channels.retain(|&c| c < labels.len());
+                    match dialog.kind {
+                        TileKind::Series => {
+                            ui.label("Channels");
+                            ui.weak("the whole stream; hide channels later in Streams");
+                        }
+                        TileKind::Psd => {
+                            ui.label("Channels");
+                            ui.vertical(|ui| {
+                                ui.weak("several, overlaid");
+                                egui::ScrollArea::vertical()
+                                    .max_height(160.0)
+                                    .id_salt("add-tile-channels")
+                                    .show(ui, |ui| {
+                                        for (ch, label) in labels.iter().enumerate() {
+                                            let mut on = dialog.channels.contains(&ch);
+                                            if ui.checkbox(&mut on, label).changed() {
+                                                if on {
+                                                    dialog.channels.push(ch);
+                                                } else {
+                                                    dialog.channels.retain(|&c| c != ch);
+                                                }
+                                            }
+                                        }
+                                    });
+                            });
+                        }
+                        TileKind::Tfr => {
+                            ui.label("Channel");
+                            let current = dialog.channels.first().copied().unwrap_or(0);
+                            let mut pick = current;
+                            egui::ComboBox::from_id_salt("add-tile-tfr-channel")
+                                .selected_text(labels.get(current).cloned().unwrap_or_default())
+                                .height(240.0)
+                                .show_ui(ui, |ui| {
+                                    for (ch, label) in labels.iter().enumerate() {
+                                        ui.selectable_value(&mut pick, ch, label);
+                                    }
+                                });
+                            if pick != current || dialog.channels.is_empty() {
+                                dialog.channels = vec![pick];
+                            }
+                        }
+                    }
                     ui.end_row();
+
+                    if dialog.kind != TileKind::Series {
+                        ui.label("Input");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut dialog.input, Plane::Filtered, "filtered");
+                            ui.add_enabled_ui(self.raw_history_s > 0.0, |ui| {
+                                ui.radio_value(&mut dialog.input, Plane::Raw, "raw");
+                            });
+                        });
+                        ui.end_row();
+                    }
 
                     ui.label("Place");
                     ui.vertical(|ui| match &reference {
@@ -787,11 +979,15 @@ impl App {
                 });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(dialog.pick.is_some(), Button::new("Add"))
-                    .clicked()
-                {
-                    add = dialog.pick.clone().map(|p| (p, dialog.place));
+                let ready = dialog.pick.is_some()
+                    && (dialog.kind == TileKind::Series || !dialog.channels.is_empty());
+                if ui.add_enabled(ready, Button::new("Add")).clicked() {
+                    let kind = match dialog.kind {
+                        TileKind::Series => NewTile::Series,
+                        TileKind::Psd => NewTile::Psd(dialog.channels.clone(), dialog.input),
+                        TileKind::Tfr => NewTile::Tfr(dialog.channels[0], dialog.input),
+                    };
+                    add = dialog.pick.clone().map(|p| (p, dialog.place, kind));
                 }
                 if ui.button("Cancel").clicked() {
                     cancel = true;
@@ -801,11 +997,11 @@ impl App {
         if modal.should_close() || cancel {
             self.add_tile = None;
         }
-        if let Some((pick, choice)) = add {
+        if let Some((pick, choice, kind)) = add {
             self.add_tile = None;
             self.last_place = choice;
             let place = self.place_for(choice);
-            self.add_tile(pick, place);
+            self.add_tile(pick, place, kind);
         }
     }
 }
@@ -818,7 +1014,7 @@ impl App {
         let name = self
             .tiles
             .get(&t)
-            .and_then(|tile| self.slot(tile.stream))
+            .and_then(|tile| self.slot(tile.stream()))
             .map_or("tile", |s| s.meta.name.as_str());
         let why = if self.focused == Some(t) {
             "selected"
