@@ -41,8 +41,12 @@ jobs:
       fail-fast: false
       matrix:
         # ubuntu-22.04 on purpose: its glibc (2.35) is the floor of our Linux
-        # builds and of the pinned liblsl "jammy" build.
-        os: [windows-latest, ubuntu-22.04, macos-14]
+        # builds and of the pinned liblsl "jammy" build. GitHub retires this
+        # image on 2027-04-17 (failing brownouts from 2027-03-23): move to
+        # 24.04 before then, together with the liblsl build we pin.
+        # macos-latest (Apple silicon) instead of a fixed version: macos-14
+        # was retired on 2026-11-02 and failed every job.
+        os: [windows-latest, ubuntu-22.04, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
