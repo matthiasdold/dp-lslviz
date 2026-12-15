@@ -4,10 +4,25 @@ description = "The dp-lslviz desktop application"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
+# All code lives in the library; the two binaries are one-line wrappers.
+[lib]
+name = "lslviz_app"
+path = "src/lib.rs"
+
+# The app. On Windows a GUI program without a console window.
 [[bin]]
 name = "dp-lslviz"
 path = "src/main.rs"
+
+# On Windows: the same program as a console program (terminal commands, logs).
+[[bin]]
+name = "dp-lslviz-cli"
+path = "src/bin/dp-lslviz-cli.rs"
 
 [dependencies]
 anyhow.workspace = true

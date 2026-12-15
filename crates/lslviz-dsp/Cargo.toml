@@ -4,6 +4,9 @@ description = "Filters (biquad, comb notch), CAR and spectral estimation on f32 
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 

@@ -23,6 +23,10 @@ members = [
 version = "0.1.0"
 edition = "2024"
 publish = false # an application, never meant for crates.io
+license = "MIT"
+authors = ["Matthias Dold <matthias.dold@gmx.net>"]
+repository = "https://github.com/matthiasdold/dp-lslviz"
+homepage = "https://matthiasdold.github.io/dp-lslviz/"
 
 # Every dependency, internal or external, is declared once here, and member
 # crates refer to it with `<name>.workspace = true`. That gives one version

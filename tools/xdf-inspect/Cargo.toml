@@ -4,6 +4,9 @@ description = "Lists the streams of an XDF file and measures index and decode sp
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true

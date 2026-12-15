@@ -210,7 +210,7 @@ Update this section whenever a crate is added.
 | `crates/lslviz-lsl` | lib | the only liblsl user (FFI, `unsafe` allowed) | `log` |
 | `crates/lslviz-replay` | lib | XDF → paced LSL outlets: play clock, feeder, player thread (M8) | `lslviz-lsl`, `lslviz-xdf`, `log` |
 | `crates/lslviz-render` | lib | per-tile column cache; wgpu trace renderer (column ring texture, one draw call per tile) | `lslviz-core`, `wgpu`, `bytemuck` (no egui) |
-| `crates/lslviz-app` | bin `dp-lslviz` | eframe app: wires threads and crates together | all libs |
+| `crates/lslviz-app` | lib `lslviz_app` + bins `dp-lslviz`, `dp-lslviz-cli` | eframe app: wires threads and crates together. Both bins call `lslviz_app::main()`; on Windows `dp-lslviz` is a GUI program (no console) and `dp-lslviz-cli` its console twin (elsewhere it only points to `dp-lslviz`) | all libs |
 | `crates/lslviz-log` | lib (binaries only) | logging backend: Python levels, stderr, Python TCP log protocol, `LogArgs` | `log`, `clap` |
 | `crates/lslviz-testutil` | lib, **dev-only** | counting allocator for no-allocation tests (`unsafe` allowed) | nothing |
 | `tools/synth-outlet` | bin | synthetic stress-test streams | `lslviz-lsl`, `lslviz-log` |

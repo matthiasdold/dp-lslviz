@@ -1,0 +1,84 @@
+# Checks for every push and pull request (AGENTS.md "Verification"):
+# fmt, clippy with warnings as errors, and the tests on Windows, Linux and
+# macOS. A second job runs the tests that need the real liblsl.
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to the same branch cancels the run still going.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: fmt + clippy
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-22.04 on purpose: its glibc (2.35) is the floor of our Linux
+        # builds and of the pinned liblsl "jammy" build.
+        os: [windows-latest, ubuntu-22.04, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux build dependencies + software GPU (lavapipe)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev mesa-vulkan-drivers
+      - name: Build both executables (on Windows a GUI program and its console twin)
+        run: cargo build --workspace --bins
+      # The GPU test runs on a software adapter where there is no GPU
+      # (lavapipe on Linux, WARP on Windows); without any adapter it reports
+      # "skipped" and passes.
+      - run: cargo test --workspace
+
+  liblsl:
+    name: tests with liblsl (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    # These tests create LSL outlets and inlets on localhost. If a runner's
+    # network setup blocks LSL discovery they fail for reasons outside our
+    # code, so this job doesn't block a merge; look at its result anyway.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - name: Fetch the pinned official liblsl (SHA-256 checked)
+        run: cargo fetch-liblsl
+      - run: cargo test -p lslviz-lsl -p lslviz-replay -- --ignored
+      - name: Logging test (needs python3)
+        if: runner.os == 'Linux'
+        run: cargo test -p lslviz-log -- --ignored

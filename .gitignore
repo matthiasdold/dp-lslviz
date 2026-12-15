@@ -49,3 +49,7 @@ desktop.ini
 
 # Logs (e.g. `... | tee monitor.log` to share test runs)
 *.log
+
+# Local test workspaces (they hold local paths and stream names). Example
+# workspaces for others go to examples/, without local paths.
+test-*.yaml

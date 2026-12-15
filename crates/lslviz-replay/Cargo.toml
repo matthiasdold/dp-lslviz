@@ -4,6 +4,9 @@ description = "Republishes XDF files as paced LSL streams"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 lslviz-lsl.workspace = true
